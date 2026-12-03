@@ -18,7 +18,7 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "uv run --directory backend python -m gitscope",
+      command: "uv run --directory backend python -m gitscope --demo",
       url: "http://127.0.0.1:8767/healthz",
       reuseExistingServer: !process.env["CI"],
       timeout: 120_000,
