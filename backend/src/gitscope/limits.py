@@ -1,0 +1,29 @@
+"""Resource caps applied while reading untrusted repositories."""
+
+from dataclasses import dataclass
+from typing import Final
+
+MIB: Final = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """Upper bounds that keep reads of a hostile repository finite.
+
+    Attributes:
+        max_object_size: Largest decompressed object, in bytes.
+        max_delta_depth: Longest allowed delta chain.
+        max_commits: Commits visited by a single history walk.
+        max_tree_entries: Entries accepted in a single tree object.
+        max_ref_count: Refs read from a repository.
+        max_packs: Packfiles opened from one object store.
+        cache_bytes: Memory budget of the object cache.
+    """
+
+    max_object_size: int = 64 * MIB
+    max_delta_depth: int = 64
+    max_commits: int = 5000
+    max_tree_entries: int = 100_000
+    max_ref_count: int = 10_000
+    max_packs: int = 64
+    cache_bytes: int = 32 * MIB
