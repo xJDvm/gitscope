@@ -3,7 +3,9 @@
 import {
   ApiError,
   ApiFormatError,
+  DEFAULT_CHURN_TOP,
   DEFAULT_GRAPH_LIMIT,
+  fetchChurn,
   fetchCommit,
   fetchGraph,
   fetchRefs,
@@ -11,6 +13,8 @@ import {
   type CommitDetail,
   type RefList,
 } from "./api";
+import { element } from "./dom";
+import { renderHeatMap } from "./heatmap";
 import { CommitGraph } from "./graph";
 import {
   commitBody,
@@ -21,6 +25,21 @@ import {
   shortRefName,
 } from "./format";
 import { formatRoute, parseRoute, type Route } from "./route";
+
+/** The views the page switches between. */
+type Tab = "graph" | "churn";
+
+/** The elements the viewer drives. */
+interface PageElements {
+  readonly repoSelect: HTMLSelectElement;
+  readonly refSelect: HTMLSelectElement;
+  readonly status: HTMLElement;
+  readonly app: HTMLElement;
+  readonly graph: HTMLElement;
+  readonly detail: HTMLElement;
+  readonly churn: HTMLElement;
+  readonly tabs: ReadonlyMap<Tab, HTMLButtonElement>;
+}
 
 /** An entry of a selector. */
 interface Choice {
@@ -51,37 +70,55 @@ class Viewer {
   readonly #repoSelect: HTMLSelectElement;
   readonly #refSelect: HTMLSelectElement;
   readonly #status: HTMLElement;
+  readonly #app: HTMLElement;
   readonly #detail: HTMLElement;
+  readonly #churn: HTMLElement;
+  readonly #tabs: ReadonlyMap<Tab, HTMLButtonElement>;
   readonly #graph: CommitGraph;
   #repoNames: readonly string[] | null = null;
   #refs: RefChoices | null = null;
   #shown: Shown | null = null;
   #shownDetail: ShownDetail | null = null;
+  #shownChurn: Shown | null = null;
+  #tab: Tab = "graph";
   #navigation = 0;
+  #churnNavigation = 0;
 
-  constructor(
-    repoSelect: HTMLSelectElement,
-    refSelect: HTMLSelectElement,
-    status: HTMLElement,
-    detail: HTMLElement,
-    graphContainer: HTMLElement,
-  ) {
-    this.#repoSelect = repoSelect;
-    this.#refSelect = refSelect;
-    this.#status = status;
-    this.#detail = detail;
-    this.#graph = new CommitGraph(graphContainer, (oid) => {
+  constructor(elements: PageElements) {
+    this.#repoSelect = elements.repoSelect;
+    this.#refSelect = elements.refSelect;
+    this.#status = elements.status;
+    this.#app = elements.app;
+    this.#detail = elements.detail;
+    this.#churn = elements.churn;
+    this.#tabs = elements.tabs;
+    this.#graph = new CommitGraph(elements.graph, (oid) => {
       const shown = this.#shown;
       if (shown !== null) {
         void this.show({ repo: shown.repo, ref: shown.ref, oid });
       }
     });
-    repoSelect.addEventListener("change", () => {
-      void this.show({ repo: repoSelect.value, ref: null, oid: null });
+    this.#repoSelect.addEventListener("change", () => {
+      void this.show({ repo: this.#repoSelect.value, ref: null, oid: null });
     });
-    refSelect.addEventListener("change", () => {
-      void this.show({ repo: repoSelect.value, ref: refSelect.value, oid: null });
+    this.#refSelect.addEventListener("change", () => {
+      void this.show({ repo: this.#repoSelect.value, ref: this.#refSelect.value, oid: null });
     });
+    for (const [tab, button] of this.#tabs) {
+      button.addEventListener("click", () => {
+        this.selectTab(tab);
+      });
+    }
+  }
+
+  /** Switches the visible view without reloading the page. */
+  selectTab(tab: Tab): void {
+    this.#tab = tab;
+    this.#app.dataset["tab"] = tab;
+    for (const [name, button] of this.#tabs) {
+      button.setAttribute("aria-selected", String(name === tab));
+    }
+    void this.#loadChurn();
   }
 
   /** Brings the page in line with `route`, reporting failures on the status line. */
@@ -154,6 +191,34 @@ class Viewer {
       await this.#loadDetail(repo, oid, token);
     }
     writeRoute({ repo, ref, oid });
+    await this.#loadChurn();
+  }
+
+  /** Fills the churn view for the shown repository and ref, unless it is already filled or hidden. */
+  async #loadChurn(): Promise<void> {
+    const shown = this.#shown;
+    if (this.#tab !== "churn" || shown === null) {
+      return;
+    }
+    const current = this.#shownChurn;
+    if (current !== null && current.repo === shown.repo && current.ref === shown.ref) {
+      return;
+    }
+    const token = ++this.#churnNavigation;
+    this.#churn.replaceChildren(element("p", "Loading churn…"));
+    try {
+      const map = await fetchChurn(shown.repo, shown.ref, DEFAULT_GRAPH_LIMIT, DEFAULT_CHURN_TOP);
+      if (token !== this.#churnNavigation) {
+        return;
+      }
+      this.#shownChurn = shown;
+      renderHeatMap(this.#churn, map, DEFAULT_CHURN_TOP);
+    } catch (error) {
+      if (token === this.#churnNavigation) {
+        this.#shownChurn = null;
+        this.#churn.replaceChildren(element("p", describeError(error)));
+      }
+    }
   }
 
   async #loadDetail(repo: string, oid: string, token: number): Promise<void> {
@@ -277,14 +342,6 @@ function addFact(list: HTMLElement, term: string, value: string, monospace = fal
   list.append(element("dt", term), dd);
 }
 
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-  return node;
-}
-
 function byId<T extends HTMLElement>(id: string, kind: { new (): T }): T {
   const node = document.getElementById(id);
   if (!(node instanceof kind)) {
@@ -294,18 +351,25 @@ function byId<T extends HTMLElement>(id: string, kind: { new (): T }): T {
 }
 
 function start(): void {
-  const viewer = new Viewer(
-    byId("repo-select", HTMLSelectElement),
-    byId("ref-select", HTMLSelectElement),
-    byId("status", HTMLElement),
-    byId("detail", HTMLElement),
-    byId("graph", HTMLElement),
-  );
+  const app = byId("app", HTMLElement);
+  const viewer = new Viewer({
+    repoSelect: byId("repo-select", HTMLSelectElement),
+    refSelect: byId("ref-select", HTMLSelectElement),
+    status: byId("status", HTMLElement),
+    app,
+    graph: byId("graph", HTMLElement),
+    detail: byId("detail", HTMLElement),
+    churn: byId("churn", HTMLElement),
+    tabs: new Map<Tab, HTMLButtonElement>([
+      ["graph", byId("tab-graph", HTMLButtonElement)],
+      ["churn", byId("tab-churn", HTMLButtonElement)],
+    ]),
+  });
   window.addEventListener("hashchange", () => {
     void viewer.show(parseRoute(location.hash));
   });
   void viewer.show(parseRoute(location.hash));
-  byId("app", HTMLElement).dataset["ready"] = "true";
+  app.dataset["ready"] = "true";
 }
 
 start();

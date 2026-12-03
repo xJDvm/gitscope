@@ -12,6 +12,10 @@ const LANE_COLORS = 8;
 const MAX_GRAPH_LIMIT = 2000;
 /** Commits requested when the caller gives no limit. */
 export const DEFAULT_GRAPH_LIMIT = 300;
+/** Largest `top` the churn endpoint accepts, which is also the largest churn map. */
+const MAX_CHURN_TOP = 100;
+/** Files requested when the caller gives no `top`. */
+export const DEFAULT_CHURN_TOP = 50;
 /** Largest response body accepted, in characters. */
 const MAX_RESPONSE_CHARS = 16 * 1024 * 1024;
 const MAX_REPOS = 1024;
@@ -30,6 +34,8 @@ const MAX_TZ_CHARS = 16;
 const BRANCH_PREFIX = "refs/heads/";
 const TAG_PREFIX = "refs/tags/";
 const OID_PATTERN = /^[0-9a-f]{40}$/;
+/** An ISO week as the server writes it, `YYYY-Www`. */
+const WEEK_PATTERN = /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/;
 
 /** A configured repository. */
 export interface RepoInfo {
@@ -95,6 +101,24 @@ export interface GraphView {
   readonly lanes: number;
   readonly nodes: readonly GraphNode[];
   readonly edges: readonly GraphEdge[];
+}
+
+/**
+ * How often one file changed in the walked commits. `weeks` counts the changes
+ * per ISO week (`YYYY-Www`, UTC) and adds up to `changes`.
+ */
+export interface ChurnFile {
+  readonly path: string;
+  readonly changes: number;
+  readonly last_oid: string;
+  readonly weeks: Readonly<Record<string, number>>;
+}
+
+/** The most changed files of the commits reached from one ref, most changed first. */
+export interface ChurnMap {
+  readonly ref: string;
+  readonly commits: number;
+  readonly files: readonly ChurnFile[];
 }
 
 /** Author or committer of a commit. */
@@ -172,15 +196,33 @@ export async function fetchGraph(
   limit: number = DEFAULT_GRAPH_LIMIT,
   signal?: AbortSignal,
 ): Promise<GraphView> {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_GRAPH_LIMIT) {
-    throw new RangeError(`limit must be an integer from 1 to ${MAX_GRAPH_LIMIT}`);
-  }
-  if (ref.length > MAX_REF_CHARS) {
-    throw new RangeError(`ref is longer than ${MAX_REF_CHARS} characters`);
-  }
+  checkWalk(ref, limit);
   const query = new URLSearchParams({ ref, limit: String(limit) });
   const body = await getJson(`${repoPath(repo)}/graph?${query.toString()}`, signal);
   return parseGraphView(body);
+}
+
+/**
+ * Fetches the files changed most often in the first `limit` commits reachable from `ref`.
+ *
+ * @throws {RangeError} if `limit` is outside 1 to 2000, `top` is outside 1 to 100,
+ *   or `ref` is too long.
+ * @throws {ApiError} on an error status; {@link ApiFormatError} on a malformed body.
+ */
+export async function fetchChurn(
+  repo: string,
+  ref: string,
+  limit: number = DEFAULT_GRAPH_LIMIT,
+  top: number = DEFAULT_CHURN_TOP,
+  signal?: AbortSignal,
+): Promise<ChurnMap> {
+  checkWalk(ref, limit);
+  if (!Number.isSafeInteger(top) || top < 1 || top > MAX_CHURN_TOP) {
+    throw new RangeError(`top must be an integer from 1 to ${MAX_CHURN_TOP}`);
+  }
+  const query = new URLSearchParams({ ref, limit: String(limit), top: String(top) });
+  const body = await getJson(`${repoPath(repo)}/churn?${query.toString()}`, signal);
+  return parseChurnMap(body);
 }
 
 /**
@@ -247,6 +289,59 @@ export function parseGraphView(value: unknown): GraphView {
   checkNodes(nodes, lanes);
   checkEdges(nodes, edges, lanes);
   return { ref, lanes, nodes, edges };
+}
+
+/**
+ * Validates a churn response, including the counts that tie the files to the
+ * number of walked commits and to their weeks.
+ */
+export function parseChurnMap(value: unknown): ChurnMap {
+  const fields = object(value, ROOT);
+  const ref = fieldOf(fields, "ref", ROOT, refText);
+  const commits = fieldOf(fields, "commits", ROOT, (v, where) =>
+    integer(v, where, 0, MAX_GRAPH_LIMIT),
+  );
+  const files = fieldOf(fields, "files", ROOT, (list, where) =>
+    array(list, where, MAX_CHURN_TOP, parseChurnFile),
+  );
+  files.forEach((file, index) => {
+    const where = `${ROOT}.files[${index}]`;
+    if (file.changes > commits) {
+      malformed(`${where}.changes`, "cannot exceed the commit count");
+    }
+    const counted = Object.values(file.weeks).reduce((sum, count) => sum + count, 0);
+    if (counted !== file.changes) {
+      malformed(`${where}.weeks`, "must add up to changes");
+    }
+  });
+  return { ref, commits, files };
+}
+
+/** Validates a churn response's file entry. */
+function parseChurnFile(value: unknown, where: string): ChurnFile {
+  const fields = object(value, where);
+  return {
+    path: fieldOf(fields, "path", where, (v, at) => text(v, at, MAX_PATH_CHARS)),
+    changes: fieldOf(fields, "changes", where, (v, at) => integer(v, at, 1, MAX_GRAPH_LIMIT)),
+    last_oid: fieldOf(fields, "last_oid", where, oid),
+    weeks: fieldOf(fields, "weeks", where, parseWeeks),
+  };
+}
+
+/** Validates the per-week counts of a churn file: ISO week keys with positive counts. */
+function parseWeeks(value: unknown, where: string): Record<string, number> {
+  const entries = Object.entries(object(value, where));
+  if (entries.length > MAX_GRAPH_LIMIT) {
+    malformed(where, `more than ${MAX_GRAPH_LIMIT} weeks`);
+  }
+  const weeks: Record<string, number> = {};
+  for (const [week, count] of entries) {
+    if (!WEEK_PATTERN.test(week)) {
+      malformed(where, "keys must be ISO weeks such as 2024-W05");
+    }
+    weeks[week] = integer(count, `${where}.${week}`, 1, MAX_GRAPH_LIMIT);
+  }
+  return weeks;
 }
 
 /** Validates a commit response. */
@@ -527,6 +622,16 @@ async function getJson(url: string, signal?: AbortSignal): Promise<unknown> {
     return JSON.parse(body) as unknown;
   } catch {
     throw new ApiFormatError("response body is not JSON");
+  }
+}
+
+/** Checks the walk parameters shared by the graph and churn endpoints. */
+function checkWalk(ref: string, limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_GRAPH_LIMIT) {
+    throw new RangeError(`limit must be an integer from 1 to ${MAX_GRAPH_LIMIT}`);
+  }
+  if (ref.length > MAX_REF_CHARS) {
+    throw new RangeError(`ref is longer than ${MAX_REF_CHARS} characters`);
   }
 }
 

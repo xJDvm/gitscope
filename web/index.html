@@ -18,14 +18,19 @@
         <select id="ref-select"></select>
       </label>
     </header>
+    <nav class="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tab-graph" aria-selected="true">Graph</button>
+      <button type="button" role="tab" id="tab-churn" aria-selected="false">Churn</button>
+    </nav>
     <p id="status" role="status" data-state="idle"></p>
-    <main id="app" class="layout" aria-label="Git history viewer">
+    <main id="app" class="layout" data-tab="graph" aria-label="Git history viewer">
       <section class="graph-panel" aria-label="Commit graph">
         <div id="graph"></div>
       </section>
       <aside id="detail" class="detail-panel" aria-label="Commit details">
         <p>Select a commit to see its details.</p>
       </aside>
+      <section id="churn" class="churn-panel" aria-label="File churn"></section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

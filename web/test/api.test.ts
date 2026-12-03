@@ -3,16 +3,19 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   ApiError,
   ApiFormatError,
+  fetchChurn,
   fetchCommit,
   fetchGraph,
   fetchRefs,
   fetchRepos,
+  parseChurnMap,
   parseCommitDetail,
   parseGraphView,
   parseRefList,
   parseRepoList,
 } from "../src/api";
 import {
+  churnFixture,
   commitFixture,
   graphFixture,
   oidOf,
@@ -51,7 +54,7 @@ function generator(seed: number): () => number {
 }
 
 const KEYS = [
-  "repos", "name", "head", "ref", "lanes", "nodes", "edges", "row", "lane", "color",
+  "repos", "name", "commits", "files", "path", "changes", "last_oid", "weeks", "head", "ref", "lanes", "nodes", "edges", "row", "lane", "color",
   "summary", "oid", "message", "author", "time", "refs", "from_row", "from_lane",
   "to_row", "to_lane", "tree", "parents", "paths", "paths_truncated", "timestamp",
   "tz", "email", "committer", "branches", "tags", "peeled", "head_target",
@@ -249,12 +252,69 @@ describe("parseCommitDetail", () => {
   });
 });
 
+function firstChurnFile(): unknown {
+  return (churnFixture() as { files: unknown[] }).files[0];
+}
+
+describe("parseChurnMap", () => {
+  it("accepts a valid churn response", () => {
+    expect(parseChurnMap(churnFixture())).toEqual(churnFixture());
+  });
+
+  it("accepts an empty walk", () => {
+    expect(parseChurnMap({ ref: "HEAD", commits: 0, files: [] })).toEqual({
+      ref: "HEAD",
+      commits: 0,
+      files: [],
+    });
+  });
+
+  it("accepts the largest counts the server can send", () => {
+    const top = Array.from({ length: 100 }, (_, index) => ({
+      path: `f${index}`,
+      changes: 2000,
+      last_oid: oidOf(index + 1),
+      weeks: { "2024-W01": 1000, "2024-W53": 1000 },
+    }));
+    expect(parseChurnMap({ ref: "HEAD", commits: 2000, files: top }).files).toHaveLength(100);
+  });
+
+  it.each<[string, (value: unknown) => unknown]>([
+    [
+      "a file changed more often than there are commits",
+      (v) =>
+        replaceAt(
+          replaceAt(v, ["files", 0, "changes"], 4),
+          ["files", 0, "weeks"],
+          { "2023-W46": 3, "2023-W47": 1 },
+        ),
+    ],
+    ["weeks that do not add up to changes", (v) => replaceAt(v, ["files", 0, "weeks", "2023-W46"], 2)],
+    ["a week key that is not an ISO week", (v) => replaceAt(v, ["files", 0, "weeks", "2023-W54"], 1)],
+    ["a week key with the wrong shape", (v) => replaceAt(v, ["files", 0, "weeks", "2023-05"], 1)],
+    ["a prototype key among the weeks", (v) => replaceAt(v, ["files", 0, "weeks"], JSON.parse('{"__proto__": 2}'))],
+    ["a week count of zero", (v) => replaceAt(v, ["files", 0, "weeks", "2023-W46"], 0)],
+    ["a fractional week count", (v) => replaceAt(v, ["files", 0, "weeks", "2023-W46"], 0.5)],
+    ["zero changes for a file", (v) => replaceAt(v, ["files", 0, "changes"], 0)],
+    ["a last commit id that is not an object id", (v) => replaceAt(v, ["files", 0, "last_oid"], "HEAD")],
+    ["a path that is not a string", (v) => replaceAt(v, ["files", 0, "path"], 7)],
+    ["a missing weeks map", (v) => removeAt(v, ["files", 0, "weeks"])],
+    ["more files than the top limit", (v) => replaceAt(v, ["files"], Array.from({ length: 101 }, () => firstChurnFile()))],
+    ["more commits than the walk limit", (v) => replaceAt(v, ["commits"], 2001)],
+    ["a missing commit count", (v) => removeAt(v, ["commits"])],
+    ["an array in place of the response", () => []],
+  ])("rejects %s", (_name, mutate) => {
+    expectRejected(parseChurnMap, mutate(churnFixture()));
+  });
+});
+
 describe("malformed input fuzzing", () => {
   const parsers: readonly (readonly [string, Parser, () => unknown])[] = [
     ["repo list", parseRepoList, repoListFixture],
     ["ref list", parseRefList, refListFixture],
     ["graph", parseGraphView, graphFixture],
     ["commit", parseCommitDetail, commitFixture],
+    ["churn", parseChurnMap, churnFixture],
   ];
 
   it.each(parsers)("rejects random values for %s with ApiFormatError only", (_name, parse) => {
@@ -359,5 +419,34 @@ describe("fetch helpers", () => {
   it("rejects a response that names another commit", async () => {
     stubFetch(JSON.stringify(commitFixture()));
     await expect(fetchCommit("demo", oidOf(2))).rejects.toBeInstanceOf(ApiFormatError);
+  });
+
+  it("sends the ref, limit and top as query parameters", async () => {
+    const urls = stubFetch(JSON.stringify(churnFixture()));
+    await expect(fetchChurn("demo", "refs/heads/main", 300, 20)).resolves.toEqual(churnFixture());
+    expect(urls).toEqual(["/api/repos/demo/churn?ref=refs%2Fheads%2Fmain&limit=300&top=20"]);
+  });
+
+  it("uses the default limit and top when the caller gives none", async () => {
+    const urls = stubFetch(JSON.stringify(churnFixture()));
+    await fetchChurn("demo", "HEAD");
+    expect(urls).toEqual(["/api/repos/demo/churn?ref=HEAD&limit=300&top=50"]);
+  });
+
+  it.each([0, 101, 1.5, Number.NaN])("refuses a top of %s without a request", async (top) => {
+    const urls = stubFetch("{}");
+    await expect(fetchChurn("demo", "HEAD", 300, top)).rejects.toBeInstanceOf(RangeError);
+    expect(urls).toEqual([]);
+  });
+
+  it.each([0, 2001])("refuses a limit of %s for churn without a request", async (limit) => {
+    const urls = stubFetch("{}");
+    await expect(fetchChurn("demo", "HEAD", limit)).rejects.toBeInstanceOf(RangeError);
+    expect(urls).toEqual([]);
+  });
+
+  it("rejects a churn body that does not match its counts", async () => {
+    stubFetch(JSON.stringify(replaceAt(churnFixture(), ["commits"], 0)));
+    await expect(fetchChurn("demo", "HEAD")).rejects.toBeInstanceOf(ApiFormatError);
   });
 });

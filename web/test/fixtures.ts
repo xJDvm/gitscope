@@ -70,6 +70,18 @@ export function commitFixture(): unknown {
   };
 }
 
+/** A churn response for three commits: `src/a.ts` changed in two weeks, `README.md` in one. */
+export function churnFixture(): unknown {
+  return {
+    ref: "HEAD",
+    commits: 3,
+    files: [
+      { path: "src/a.ts", changes: 2, last_oid: oidOf(1), weeks: { "2023-W46": 1, "2023-W47": 1 } },
+      { path: "README.md", changes: 1, last_oid: oidOf(2), weeks: { "2023-W47": 1 } },
+    ],
+  };
+}
+
 /** Container types used to walk into fixtures. */
 type Container = Record<string | number, unknown>;
 
