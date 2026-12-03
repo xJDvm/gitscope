@@ -99,11 +99,29 @@ guard). Raises if the stream is truncated, if output exceeds `max_size`, or if
   committer, message)`; `Signature(name, email, timestamp: int, tz: str)`.
   Headers until the first blank line; unknown headers (`gpgsig`, `mergetag`,
   `encoding`) skipped, including continuation lines starting with a space.
-  Text decoded UTF-8 with `errors="replace"`.
+  Message decoded UTF-8 with `errors="replace"` (display text).
 - `parse_tree(body) -> list[TreeEntry(mode, name, oid)]`: `"<mode> <name>\0"
   + 20 raw bytes`; mode in the known set (`100644`, `100755`, `120000`,
   `40000`, `160000`); names must not be empty, `.`, `..` or contain `/`.
 - `parse_tag(body) -> Tag(object, type, tag, tagger | None, message)`.
+- **Text and names.** Names that identify something are decoded UTF-8 with
+  `errors="surrogateescape"`: tree entry names, tag names, and the name and
+  email of every signature. Git names are bytes, and two distinct non-UTF-8
+  names (`b"a\xff"`, `b"a\xfe"`) must stay distinct, otherwise `replace`
+  would merge them into `"a�"`, make `changed_paths` report a false duplicate
+  and make paths ambiguous. `surrogateescape` maps each invalid byte to
+  U+DC80..U+DCFF, is injective, and is reversible:
+  `name.encode("utf-8", "surrogateescape") == original_bytes`. Consequences:
+  - Such `str` values may contain lone surrogates. Strict UTF-8 encoding of
+    them raises, so the presentation layer (API, JSON, UI) must encode paths
+    and names with `encode("utf-8", "surrogateescape")` when it needs bytes,
+    and must not assume that `str(path).encode("utf-8")` succeeds.
+  - Error messages quote names with `repr` or decode them with `replace`, so
+    `GitFormatError` text stays encodable.
+  - Commit and tag messages, which are display text and not identifiers, keep
+    `replace`. Object and tag type names are matched against a fixed set of
+    ASCII words, so `replace` cannot merge two distinct values there. Modes
+    are ASCII-checked against the known set.
 
 ### 3.4 Deltas (`delta.py`)
 

@@ -1,4 +1,15 @@
-"""Object ids, loose object reading, and commit, tree and tag parsing."""
+"""Object ids, loose object reading, and commit, tree and tag parsing.
+
+Text policy. Names that identify an object or a person (tree entry names, tag
+names, signature names and emails) are decoded as UTF-8 with
+``errors="surrogateescape"``. Distinct byte names therefore stay distinct
+strings, and ``name.encode("utf-8", "surrogateescape")`` restores the original
+bytes exactly. Such strings may contain lone surrogates (U+DC80 to U+DCFF), so
+a presentation layer must encode them with ``surrogateescape``; strict UTF-8
+encoding raises ``UnicodeEncodeError``. Commit and tag messages are display
+text and keep ``errors="replace"``, as do diagnostics in error messages, which
+must stay encodable.
+"""
 
 import hashlib
 import re
@@ -56,8 +67,8 @@ class Signature:
     """A person and time stamp from an ``author``, ``committer`` or ``tagger`` line.
 
     Attributes:
-        name: Display name; may be empty.
-        email: Email address between the angle brackets.
+        name: Display name, decoded as described in the module notes; may be empty.
+        email: Email address between the angle brackets, decoded like ``name``.
         timestamp: Seconds since the Unix epoch.
         tz: Offset from UTC as written in the object, such as ``+0100`` or ``-0430``.
     """
@@ -79,6 +90,7 @@ class Commit:
         author: Author signature.
         committer: Committer signature.
         message: Message after the blank line, decoded as UTF-8 with replacement.
+            Not an identifier, so lossy decoding is acceptable here.
     """
 
     oid: Oid
@@ -95,7 +107,8 @@ class TreeEntry:
 
     Attributes:
         mode: Octal mode as written in the tree, such as ``100644`` or ``40000``.
-        name: Single path component, decoded as UTF-8 with replacement.
+        name: Single path component, decoded with ``surrogateescape`` as described in
+            the module notes; it may contain lone surrogates.
         oid: Id of the blob, subtree or submodule commit.
     """
 
@@ -111,7 +124,7 @@ class Tag:
     Attributes:
         object: Id of the tagged object.
         type: Type of the tagged object.
-        tag: Tag name.
+        tag: Tag name, decoded like :attr:`TreeEntry.name`.
         tagger: Tagger signature, or ``None`` when the tag has no tagger line.
         message: Message after the blank line, decoded as UTF-8 with replacement.
     """
@@ -277,7 +290,7 @@ def parse_tree(body: bytes, *, limits: Limits = _DEFAULT_LIMITS) -> list[TreeEnt
         entries.append(
             TreeEntry(
                 mode=mode.decode("ascii"),
-                name=name.decode("utf-8", errors="replace"),
+                name=name.decode("utf-8", errors="surrogateescape"),
                 oid=body[nul + 1 : end].hex(),
             )
         )
@@ -314,7 +327,7 @@ def parse_tag(body: bytes) -> Tag:
     return Tag(
         object=_parse_oid(object_id),
         type=kind,
-        tag=name.decode("utf-8", errors="replace"),
+        tag=name.decode("utf-8", errors="surrogateescape"),
         tagger=None if tagger is None else _parse_signature(tagger),
         message=message.decode("utf-8", errors="replace"),
     )
@@ -379,7 +392,7 @@ def _parse_oid(raw: bytes) -> Oid:
 
 def _parse_signature(raw: bytes) -> Signature:
     """Parse ``Name <email> <timestamp> <tz>``."""
-    match = _SIGNATURE_RE.fullmatch(raw.decode("utf-8", errors="replace"))
+    match = _SIGNATURE_RE.fullmatch(raw.decode("utf-8", errors="surrogateescape"))
     if match is None:
         raise GitFormatError("malformed signature line")
     return Signature(

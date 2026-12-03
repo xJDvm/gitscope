@@ -341,6 +341,27 @@ def test_duplicate_tree_entry_names_are_refused(tmp_path: Path) -> None:
         changed_paths(repo, repo.commit(oid))
 
 
+def test_non_utf8_names_that_differ_stay_distinct_in_changed_paths(tmp_path: Path) -> None:
+    repo = _init_bare(tmp_path)
+    old = bytes.fromhex(_store(tmp_path, "blob", b"old"))
+    new = bytes.fromhex(_store(tmp_path, "blob", b"new"))
+
+    def commit(first: bytes, parents: list[Oid]) -> Oid:
+        tree_body = b"100644 a\xff\0" + first + b"100644 a\xfe\0" + old
+        tree = _store(tmp_path, "tree", tree_body)
+        return _store(tmp_path, "commit", _commit_body(tree, parents, BASE_TIME, BASE_TIME))
+
+    parent = commit(old, [])
+    child = commit(new, [parent])
+
+    assert changed_paths(repo, repo.commit(child)) == ["a\udcff"]
+    assert changed_paths(repo, repo.commit(parent)) == ["a\udcfe", "a\udcff"]
+    assert [file.path for file in churn(repo, [repo.commit(parent)]).files] == [
+        "a\udcfe",
+        "a\udcff",
+    ]
+
+
 @PROPERTY
 @given(file_maps(), file_maps())
 def test_changed_paths_equal_the_difference_of_the_file_maps(

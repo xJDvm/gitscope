@@ -396,6 +396,20 @@ def test_parse_commit_accepts_empty_name_and_zero_timestamp() -> None:
     assert author == Signature(name="", email="anon@example.com", timestamp=0, tz="+0000")
 
 
+def test_parse_commit_keeps_non_utf8_signature_names_distinct() -> None:
+    body = (
+        f"tree {TREE_A}\n".encode()
+        + b"author Ana\xff <ana@example.com> 1700000000 +0000\ncommitter "
+        + _sig()
+        + b"\n\nmessage\n"
+    )
+
+    author = parse_commit(body).author
+
+    assert author.name == "Ana\udcff"
+    assert author.name.encode("utf-8", "surrogateescape") == b"Ana\xff"
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -488,6 +502,18 @@ def test_parse_tree_accepts_names_with_spaces_and_dots() -> None:
     assert [e.name for e in parse_tree(body)] == ["my file.txt", "..hidden"]
 
 
+def test_parse_tree_keeps_distinct_non_utf8_names_distinct() -> None:
+    body = _tree_body((b"100644", b"a\xff", RAW_TREE), (b"100644", b"a\xfe", RAW_TREE))
+
+    assert [entry.name for entry in parse_tree(body)] == ["a\udcff", "a\udcfe"]
+
+
+def test_parse_tree_keeps_valid_utf8_name_unchanged() -> None:
+    body = _tree_body((b"100644", "café ñ.md".encode(), RAW_TREE))
+
+    assert [entry.name for entry in parse_tree(body)] == ["café ñ.md"]
+
+
 @pytest.mark.parametrize("name", [b"..", b".", b"", b"a/b", b"/", b"x/"])
 def test_parse_tree_invalid_name_is_rejected(name: bytes) -> None:
     body = _tree_body((b"100644", name, RAW_TREE))
@@ -547,6 +573,22 @@ def test_parse_tree_round_trips_generated_entries(
     parsed = parse_tree(body)
 
     assert parsed == [TreeEntry(mode=mode, name=name, oid=raw.hex()) for mode, name, raw in entries]
+
+
+_BYTE_NAMES = st.binary(min_size=1, max_size=20).filter(
+    lambda name: b"/" not in name and b"\0" not in name and name not in (b".", b"..")
+)
+
+
+@FUZZ
+@given(names=st.lists(_BYTE_NAMES, min_size=1, max_size=8, unique=True))
+def test_parse_tree_names_are_distinct_and_restore_their_bytes(names: list[bytes]) -> None:
+    body = _tree_body(*[(b"100644", name, RAW_TREE) for name in names])
+
+    parsed = [entry.name for entry in parse_tree(body)]
+
+    assert len(set(parsed)) == len(names)
+    assert [name.encode("utf-8", "surrogateescape") for name in parsed] == names
 
 
 @FUZZ

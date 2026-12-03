@@ -27,7 +27,8 @@ class FileChurn:
     """How often one path changed across a set of commits.
 
     Attributes:
-        path: Slash-separated path relative to the repository root.
+        path: Slash-separated path relative to the repository root. Components that
+            are not UTF-8 hold surrogate escapes, see :mod:`gitscope.objects`.
         changes: Number of commits that added, removed or changed the path.
         last_oid: Id of the first commit, in the order given to :func:`churn`,
             that changed the path.
@@ -131,7 +132,9 @@ def changed_paths(repo: Repository, commit: Commit) -> list[str]:
 
     Returns:
         Slash-separated file paths, sorted. Symbolic links and submodules count
-        as files.
+        as files. Components that are not UTF-8 hold surrogate escapes, so distinct
+        byte names give distinct paths; encode with ``surrogateescape`` to get the
+        original bytes back.
 
     Raises:
         GitFormatError: If a tree is malformed, has duplicate entry names, or
