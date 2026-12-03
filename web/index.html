@@ -4,10 +4,28 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>gitscope</title>
+    <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <main id="app" aria-label="Git history viewer">
+    <header class="topbar">
       <h1>gitscope</h1>
+      <label>
+        Repository
+        <select id="repo-select"></select>
+      </label>
+      <label>
+        Ref
+        <select id="ref-select"></select>
+      </label>
+    </header>
+    <p id="status" role="status" data-state="idle"></p>
+    <main id="app" class="layout" aria-label="Git history viewer">
+      <section class="graph-panel" aria-label="Commit graph">
+        <div id="graph"></div>
+      </section>
+      <aside id="detail" class="detail-panel" aria-label="Commit details">
+        <p>Select a commit to see its details.</p>
+      </aside>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
