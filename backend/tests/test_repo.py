@@ -1,0 +1,405 @@
+import zlib
+from collections.abc import Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+from deltagen import make_delta
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from packgen import FullObject, PackItem, RefDelta, index_for, write_pack
+
+from gitscope.errors import GitFormatError, ObjectNotFound
+from gitscope.limits import Limits
+from gitscope.objects import ObjectKind, Oid, oid_of
+from gitscope.repo import Repository
+
+PROPERTY = settings(max_examples=30, deadline=None)
+AUTHOR = "A <a@example.com> 1700000000 +0000"
+
+
+def _make_git_dir(root: Path) -> Path:
+    """Create an empty ``.git`` directory with the standard layout under ``root``."""
+    git_dir = root / ".git"
+    (git_dir / "objects" / "pack").mkdir(parents=True)
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+    return git_dir
+
+
+def _write_loose(git_dir: Path, kind: ObjectKind, body: bytes) -> Oid:
+    """Store an object as a zlib-compressed loose file and return its id."""
+    oid = oid_of(kind, body)
+    raw = f"{kind} {len(body)}\0".encode("ascii") + body
+    path = git_dir / "objects" / oid[:2] / oid[2:]
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(zlib.compress(raw))
+    return oid
+
+
+def _install_pack(git_dir: Path, name: str, items: Sequence[tuple[PackItem, Oid]]) -> None:
+    """Write ``name.pack`` and ``name.idx`` holding ``items`` in order."""
+    pack = write_pack([item for item, _ in items])
+    pack_dir = git_dir / "objects" / "pack"
+    (pack_dir / f"{name}.pack").write_bytes(pack.data)
+    (pack_dir / f"{name}.idx").write_bytes(index_for(pack, [oid for _, oid in items]))
+
+
+def _blob_items(bodies: Sequence[bytes]) -> list[tuple[PackItem, Oid]]:
+    """Wrap blob bodies as full pack items with their ids."""
+    return [(FullObject("blob", body), oid_of("blob", body)) for body in bodies]
+
+
+def _commit_body(tree: Oid, parents: Sequence[Oid] = (), message: str = "msg\n") -> bytes:
+    """Build the body of a commit with the given tree and parents."""
+    lines = [f"tree {tree}", *(f"parent {parent}" for parent in parents)]
+    lines += [f"author {AUTHOR}", f"committer {AUTHOR}", "", message]
+    return "\n".join(lines).encode()
+
+
+def _tag_body(target: Oid, kind: str, name: str) -> bytes:
+    """Build the body of an annotated tag."""
+    return (f"object {target}\ntype {kind}\ntag {name}\ntagger {AUTHOR}\n\nrelease\n").encode()
+
+
+def test_open_accepts_work_tree_and_bare_repository(tmp_path: Path) -> None:
+    _make_git_dir(tmp_path / "work")
+    bare = tmp_path / "bare.git"
+    (bare / "objects").mkdir(parents=True)
+    (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+
+    work_blob = _write_loose(tmp_path / "work" / ".git", "blob", b"work\n")
+    bare_blob = _write_loose(bare, "blob", b"bare\n")
+
+    assert Repository.open(tmp_path / "work").read(work_blob).body == b"work\n"
+    assert Repository.open(bare).read(bare_blob).body == b"bare\n"
+
+
+def test_gitdir_file_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / ".git").write_text("gitdir: ../elsewhere\n", encoding="ascii")
+
+    with pytest.raises(GitFormatError, match="not supported"):
+        Repository.open(tmp_path / "work")
+
+
+def test_directory_without_repository_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(GitFormatError, match="not a git repository"):
+        Repository.open(tmp_path)
+
+
+def test_reads_loose_object_and_verifies_it(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"hello\n")
+
+    obj = Repository.open(tmp_path).read(oid)
+
+    assert obj.kind == "blob"
+    assert obj.body == b"hello\n"
+    assert obj.oid == oid
+
+
+def test_reads_object_from_pack(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    bodies = [b"first\n", b"second\n"]
+    _install_pack(git_dir, "pack-a", _blob_items(bodies))
+
+    repo = Repository.open(tmp_path)
+
+    for body in bodies:
+        assert repo.read(oid_of("blob", body)).body == body
+
+
+def test_missing_object_raises_object_not_found(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"x\n"]))
+    repo = Repository.open(tmp_path)
+
+    with pytest.raises(ObjectNotFound):
+        repo.read("f" * 40)
+
+
+def test_empty_repository_reports_missing_object(tmp_path: Path) -> None:
+    _make_git_dir(tmp_path)
+    repo = Repository.open(tmp_path)
+
+    with pytest.raises(ObjectNotFound):
+        repo.read("e" * 40)
+    assert list(repo.iter_all_oids()) == []
+
+
+def test_malformed_object_id_is_rejected(tmp_path: Path) -> None:
+    _make_git_dir(tmp_path)
+
+    with pytest.raises(GitFormatError, match="not an object id"):
+        Repository.open(tmp_path).read("ABC")
+
+
+def test_loose_object_stored_under_wrong_name_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"real\n")
+    other = "0" * 40
+    (git_dir / "objects" / other[:2]).mkdir()
+    (git_dir / "objects" / other[:2] / other[2:]).write_bytes(
+        (git_dir / "objects" / oid[:2] / oid[2:]).read_bytes()
+    )
+
+    with pytest.raises(GitFormatError, match="does not hash"):
+        Repository.open(tmp_path).read(other)
+
+
+def test_commit_tree_and_tag_are_parsed(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    blob = _write_loose(git_dir, "blob", b"content\n")
+    tree_body = b"100644 file.txt\0" + bytes.fromhex(blob)
+    tree = _write_loose(git_dir, "tree", tree_body)
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+    tag = _write_loose(git_dir, "tag", _tag_body(commit, "commit", "v1"))
+    repo = Repository.open(tmp_path)
+
+    parsed_commit = repo.commit(commit)
+    assert parsed_commit.oid == commit
+    assert parsed_commit.tree == tree
+    assert parsed_commit.parents == ()
+    assert repo.tree(tree)[0].oid == blob
+    assert repo.tree(tree)[0].name == "file.txt"
+    assert repo.tag(tag).object == commit
+    assert repo.tag(tag).tag == "v1"
+
+
+def test_typed_accessors_reject_other_kinds(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    blob = _write_loose(git_dir, "blob", b"x\n")
+    repo = Repository.open(tmp_path)
+
+    with pytest.raises(GitFormatError, match="is a blob, not a commit"):
+        repo.commit(blob)
+    with pytest.raises(GitFormatError, match="is a blob, not a tree"):
+        repo.tree(blob)
+    with pytest.raises(GitFormatError, match="is a blob, not a tag"):
+        repo.tag(blob)
+
+
+def test_peel_returns_commit_unchanged(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+
+    assert Repository.open(tmp_path).peel(commit) == commit
+
+
+def test_peel_follows_nested_tags(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+    outer = commit
+    for level in range(10):
+        outer = _write_loose(git_dir, "tag", _tag_body(outer, "tag", f"t{level}"))
+
+    assert Repository.open(tmp_path).peel(outer) == commit
+
+
+def test_peel_rejects_more_than_ten_nested_tags(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+    outer = commit
+    for level in range(11):
+        outer = _write_loose(git_dir, "tag", _tag_body(outer, "tag", f"t{level}"))
+
+    with pytest.raises(GitFormatError, match="longer than 10"):
+        Repository.open(tmp_path).peel(outer)
+
+
+def test_peel_rejects_tag_of_tree(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    tag = _write_loose(git_dir, "tag", _tag_body(tree, "tree", "trees"))
+
+    with pytest.raises(GitFormatError, match="does not peel to a commit"):
+        Repository.open(tmp_path).peel(tag)
+
+
+def test_peel_of_packed_tag_chain(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+    inner = _tag_body(commit, "commit", "inner")
+    outer = _tag_body(oid_of("tag", inner), "tag", "outer")
+    inner_oid = oid_of("tag", inner)
+    outer_oid = oid_of("tag", outer)
+    _install_pack(
+        git_dir,
+        "pack-tags",
+        [(FullObject("tag", inner), inner_oid), (FullObject("tag", outer), outer_oid)],
+    )
+
+    assert Repository.open(tmp_path).peel(outer_oid) == commit
+
+
+def _cross_pack_chain(git_dir: Path, length: int) -> list[Oid]:
+    """Store ``length + 1`` blobs, each in its own pack, as a chain of ``REF_DELTA``s.
+
+    Pack ``i`` holds blob ``i`` as a delta against blob ``i - 1``, which lives in
+    another pack, so reading the last blob takes ``length`` cross-pack hops.
+    """
+    bodies = [b"base content " * 20]
+    for index in range(1, length + 1):
+        bodies.append(bodies[-1] + f"step {index}\n".encode())
+    oids = [oid_of("blob", body) for body in bodies]
+    _install_pack(git_dir, "pack-0", _blob_items(bodies[:1]))
+    for index in range(1, length + 1):
+        delta = make_delta(bodies[index - 1], bodies[index])
+        item = RefDelta(base=oids[index - 1], delta=delta)
+        _install_pack(git_dir, f"pack-{index}", [(item, oids[index])])
+    return oids
+
+
+def test_cross_pack_ref_delta_is_resolved(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oids = _cross_pack_chain(git_dir, length=1)
+
+    obj = Repository.open(tmp_path).read(oids[1])
+
+    assert obj.body == b"base content " * 20 + b"step 1\n"
+
+
+def test_cross_pack_chain_within_max_delta_depth_resolves(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oids = _cross_pack_chain(git_dir, length=4)
+
+    repo = Repository.open(tmp_path, limits=Limits(max_delta_depth=4))
+
+    assert repo.read(oids[4]).oid == oids[4]
+
+
+def test_cross_pack_chain_beyond_max_delta_depth_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oids = _cross_pack_chain(git_dir, length=4)
+
+    repo = Repository.open(tmp_path, limits=Limits(max_delta_depth=3))
+
+    with pytest.raises(GitFormatError, match="cross-pack delta chain"):
+        repo.read(oids[4])
+
+
+def test_cross_pack_cycle_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    first, second = "a" * 40, "b" * 40
+    delta = make_delta(b"x", b"x")
+    _install_pack(git_dir, "pack-a", [(RefDelta(base=second, delta=delta), first)])
+    _install_pack(git_dir, "pack-b", [(RefDelta(base=first, delta=delta), second)])
+
+    with pytest.raises(GitFormatError):
+        Repository.open(tmp_path).read(first)
+
+
+def test_too_many_packs_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    repo = Repository.open(tmp_path, limits=Limits(max_packs=1))
+
+    with pytest.raises(GitFormatError, match="more than 1 packs"):
+        repo.read(oid_of("blob", b"a\n"))
+
+
+def test_index_without_pack_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    pack = write_pack([FullObject("blob", b"lonely\n")])
+    (git_dir / "objects" / "pack" / "pack-x.idx").write_bytes(
+        index_for(pack, [oid_of("blob", b"lonely\n")])
+    )
+
+    with pytest.raises(GitFormatError, match="cannot open the pack"):
+        Repository.open(tmp_path).read(oid_of("blob", b"lonely\n"))
+
+
+def test_pack_stored_as_loose_and_packed_is_listed_once(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    packed = b"packed\n"
+    loose_only = b"loose\n"
+    _install_pack(git_dir, "pack-a", _blob_items([packed]))
+    _write_loose(git_dir, "blob", packed)
+    loose_oid = _write_loose(git_dir, "blob", loose_only)
+
+    oids = list(Repository.open(tmp_path).iter_all_oids())
+
+    assert sorted(oids) == sorted({oid_of("blob", packed), loose_oid})
+    assert len(oids) == len(set(oids))
+
+
+def test_refs_are_read_through_the_repository(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    tree = _write_loose(git_dir, "tree", b"")
+    commit = _write_loose(git_dir, "commit", _commit_body(tree))
+    (git_dir / "refs" / "heads" / "main").write_text(f"{commit}\n", encoding="ascii")
+
+    refs = Repository.open(tmp_path).refs()
+
+    assert refs.head == commit
+    assert refs.refs == {"refs/heads/main": commit}
+
+
+def test_cache_never_exceeds_its_budget(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    bodies = [bytes([index]) * 100 for index in range(30)]
+    _install_pack(git_dir, "pack-a", _blob_items(bodies))
+    repo = Repository.open(tmp_path, limits=Limits(cache_bytes=1000))
+
+    for body in bodies:
+        assert repo.read(oid_of("blob", body)).body == body
+        assert repo.cached_bytes <= 1000
+    assert repo.cached_bytes > 0
+
+
+def test_object_larger_than_cache_is_not_cached(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    big = b"z" * 2000
+    oid = _write_loose(git_dir, "blob", big)
+    repo = Repository.open(tmp_path, limits=Limits(cache_bytes=1000))
+
+    assert repo.read(oid).body == big
+    assert repo.cached_bytes == 0
+
+
+def test_cache_evicts_least_recently_used_object(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    first = _write_loose(git_dir, "blob", b"a" * 100)
+    second = _write_loose(git_dir, "blob", b"b" * 100)
+    third = _write_loose(git_dir, "blob", b"c" * 100)
+    # Each entry costs 100 + 128 bytes, so the budget holds two of them.
+    repo = Repository.open(tmp_path, limits=Limits(cache_bytes=500))
+
+    repo.read(first)
+    repo.read(second)
+    repo.read(first)
+    repo.read(third)
+
+    assert repo.cached_bytes == 2 * (100 + 128)
+    assert repo.read(first).body == b"a" * 100
+
+
+@PROPERTY
+@given(
+    budget=st.integers(min_value=0, max_value=3000),
+    reads=st.lists(st.integers(min_value=0, max_value=9), min_size=1, max_size=40),
+)
+def test_cache_budget_holds_for_any_read_sequence(budget: int, reads: list[int]) -> None:
+    bodies = [bytes([index]) * (50 + 40 * index) for index in range(10)]
+    with TemporaryDirectory() as directory:
+        git_dir = _make_git_dir(Path(directory))
+        oids = [_write_loose(git_dir, "blob", body) for body in bodies]
+        repo = Repository.open(Path(directory), limits=Limits(cache_bytes=budget))
+
+        for index in reads:
+            assert repo.read(oids[index]).body == bodies[index]
+            assert repo.cached_bytes <= budget
+
+
+def test_unreadable_pack_index_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    (git_dir / "objects" / "pack" / "pack-bad.idx").write_bytes(b"not an index")
+
+    with pytest.raises(GitFormatError):
+        Repository.open(tmp_path).read("0" * 40)
