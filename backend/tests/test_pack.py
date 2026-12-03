@@ -1,4 +1,5 @@
 import random
+import tracemalloc
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,7 +24,7 @@ from packgen import (
 
 from gitscope.errors import GitFormatError, ObjectNotFound
 from gitscope.idx import PackIndex
-from gitscope.limits import Limits
+from gitscope.limits import MIB, Limits
 from gitscope.objects import ObjectKind, Oid, RawObject, oid_of
 from gitscope.pack import Pack, RefResolver
 
@@ -383,6 +384,78 @@ def test_delta_result_above_max_object_size_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(GitFormatError, match="exceeds 10 bytes"):
         opened.read(oid_of("blob", target))
+
+
+def test_delta_payloads_of_a_chain_share_one_budget(tmp_path: Path) -> None:
+    # The budget is 2 * 1000 + 32 = 2032 bytes; the first delta leaves 532 of it.
+    base = b"x"
+    pack = write_pack(
+        [FullObject("blob", base), OfsDelta(0, bytes(1500)), OfsDelta(1, bytes(1500))]
+    )
+    oids = [oid_of("blob", base), "1" * 40, "2" * 40]
+    opened = _open(tmp_path, pack, oids, limits=Limits(max_object_size=1000))
+
+    with pytest.raises(GitFormatError, match="exceeds 532 bytes left"):
+        opened.read_at(pack.offsets[2])
+
+
+def test_chain_of_large_zero_deltas_is_rejected_without_exhausting_memory(tmp_path: Path) -> None:
+    # Each delta inflates to 1 MiB of zeros but compresses to about 1 KiB. Only two
+    # fit in the 2 MiB budget of a 1 MiB limit; the rest must be refused unread.
+    count = 40
+    base = b"x"
+    items: list[PackItem] = [FullObject("blob", base)]
+    items += [OfsDelta(index, bytes(MIB)) for index in range(count)]
+    pack = write_pack(items)
+    oids = [oid_of("blob", base)] + [f"{index:040x}" for index in range(1, count + 1)]
+    opened = _open(tmp_path, pack, oids, limits=Limits(max_object_size=MIB))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(GitFormatError, match="exceeds 32 bytes left"):
+            opened.read_at(pack.offsets[-1])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 8 * MIB
+
+
+def test_delta_declared_above_the_whole_budget_is_refused_before_inflating(tmp_path: Path) -> None:
+    base = b"x"
+    pack = write_pack([FullObject("blob", base), OfsDelta(0, bytes(10 * MIB))])
+    oids = [oid_of("blob", base), "1" * 40]
+    opened = _open(tmp_path, pack, oids, limits=Limits(max_object_size=MIB))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(GitFormatError, match=f"exceeds {2 * MIB + 32} bytes left"):
+            opened.read_at(pack.offsets[1])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * MIB
+
+
+def test_pack_deleted_after_opening_is_a_format_error(tmp_path: Path) -> None:
+    body = b"gone\n"
+    pack = write_pack([FullObject("blob", body)])
+    opened = _open(tmp_path, pack, [oid_of("blob", body)])
+    (tmp_path / "pack.pack").unlink()
+
+    with pytest.raises(GitFormatError, match="cannot read pack entry"):
+        opened.read_at(pack.offsets[0])
+
+
+def test_pack_path_that_is_a_directory_is_a_format_error(tmp_path: Path) -> None:
+    body = b"dir\n"
+    pack = write_pack([FullObject("blob", body)])
+    index = PackIndex.parse(index_for(pack, [oid_of("blob", body)]))
+    (tmp_path / "dir.pack").mkdir()
+
+    with pytest.raises(GitFormatError, match="cannot read dir.pack"):
+        Pack.open(tmp_path / "dir.pack", index, Limits(), _unresolvable)
 
 
 def test_read_of_an_unlisted_id_raises_object_not_found(tmp_path: Path) -> None:

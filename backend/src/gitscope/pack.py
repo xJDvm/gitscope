@@ -80,6 +80,9 @@ class Pack:
     Instances are created with :meth:`open`. Entries are read from the file on
     demand, so memory use is bounded by the object size limits rather than by
     the pack size.
+
+    An instance keeps mutable state while a read is in progress, so it is not
+    thread-safe; use one instance per thread or serialise calls externally.
     """
 
     def __init__(
@@ -108,7 +111,8 @@ class Pack:
         self._resolve_ref = resolve_ref
         self._end = end
         # Offsets whose entries are being resolved. Re-entry through a resolver
-        # into an offset already on the stack is a cycle.
+        # into an offset already on the stack is a cycle. This set is mutated
+        # without locking, so concurrent reads on one instance are unsafe.
         self._in_flight: set[int] = set()
 
     @classmethod
@@ -135,34 +139,38 @@ class Pack:
             The pack, ready for :meth:`read` and :meth:`read_at`.
 
         Raises:
-            GitFormatError: If the file is truncated, is not a version 2 or 3
-                pack, declares an object count different from the index, has a
-                trailer that does not match its contents, or has a trailer that
-                differs from the pack checksum recorded in the index.
-            OSError: If the file cannot be opened.
+            GitFormatError: If the file cannot be read, is truncated, is not a
+                version 2 or 3 pack, declares an object count different from the
+                index, has a trailer that does not match its contents, or has a
+                trailer that differs from the pack checksum recorded in the index.
         """
-        with pack_path.open("rb") as handle:
-            handle.seek(0, 2)
-            size = handle.tell()
-            if size < _HEADER_SIZE + _TRAILER_SIZE:
-                raise GitFormatError("pack is truncated")
-            handle.seek(0)
-            magic, version, count = struct.unpack(">4sII", handle.read(_HEADER_SIZE))
-            if magic != _PACK_MAGIC or version not in _SUPPORTED_VERSIONS:
-                raise GitFormatError("not a version 2 or 3 pack")
-            if count != len(idx):
-                raise GitFormatError(f"pack holds {count} objects but the index lists {len(idx)}")
+        try:
+            with pack_path.open("rb") as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                if size < _HEADER_SIZE + _TRAILER_SIZE:
+                    raise GitFormatError("pack is truncated")
+                handle.seek(0)
+                magic, version, count = struct.unpack(">4sII", handle.read(_HEADER_SIZE))
+                if magic != _PACK_MAGIC or version not in _SUPPORTED_VERSIONS:
+                    raise GitFormatError("not a version 2 or 3 pack")
+                if count != len(idx):
+                    raise GitFormatError(
+                        f"pack holds {count} objects but the index lists {len(idx)}"
+                    )
 
-            digest = hashlib.sha1(usedforsecurity=False)
-            handle.seek(0)
-            remaining = size - _TRAILER_SIZE
-            while remaining:
-                chunk = handle.read(min(_CHUNK_SIZE, remaining))
-                if not chunk:
-                    raise GitFormatError("pack changed while it was being verified")
-                digest.update(chunk)
-                remaining -= len(chunk)
-            trailer = handle.read(_TRAILER_SIZE)
+                digest = hashlib.sha1(usedforsecurity=False)
+                handle.seek(0)
+                remaining = size - _TRAILER_SIZE
+                while remaining:
+                    chunk = handle.read(min(_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise GitFormatError("pack changed while it was being verified")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                trailer = handle.read(_TRAILER_SIZE)
+        except OSError as exc:
+            raise GitFormatError(f"cannot read {pack_path.name}") from exc
 
         if trailer != digest.digest():
             raise GitFormatError("pack checksum does not match its contents")
@@ -209,8 +217,9 @@ class Pack:
         Raises:
             GitFormatError: If the offset is outside the entry area, an entry
                 header or payload is malformed or truncated, its type is not
-                supported, its size exceeds the limits, a delta chain is cyclic
-                or too long, or a delta does not apply.
+                supported, its size exceeds the limits, the delta payloads of a
+                chain exceed their shared budget, a delta chain is cyclic or too
+                long, the pack cannot be read, or a delta does not apply.
             ObjectNotFound: If a ``REF_DELTA`` base is missing from the pack and
                 the resolver cannot find it.
         """
@@ -218,6 +227,8 @@ class Pack:
         try:
             with self._path.open("rb") as handle:
                 kind, body, deltas = self._walk_chain(handle, offset, claimed)
+        except OSError as exc:
+            raise GitFormatError("cannot read pack entry", offset=offset) from exc
         finally:
             self._in_flight.difference_update(claimed)
         for payload in reversed(deltas):
@@ -228,6 +239,11 @@ class Pack:
         self, handle: BinaryIO, offset: int, claimed: list[int]
     ) -> tuple[ObjectKind, bytes, list[bytes]]:
         """Follow delta bases until a full object or an external base is found.
+
+        The inflated delta payloads of one chain share a budget of
+        :func:`_delta_size_limit` bytes. The budget is checked against each
+        entry's declared size before it is inflated, so a chain cannot hold more
+        delta memory than that bound however many entries it has.
 
         Args:
             handle: Open pack file.
@@ -240,13 +256,14 @@ class Pack:
             from the outermost entry to the innermost one.
         """
         deltas: list[bytes] = []
+        budget = _delta_size_limit(self._limits)
         current = offset
         while True:
             if current in self._in_flight:
                 raise GitFormatError("delta chain contains a cycle", offset=current)
             self._in_flight.add(current)
             claimed.append(current)
-            entry = self._read_entry(handle, current)
+            entry = self._read_entry(handle, current, budget)
             if isinstance(entry, _Full):
                 return entry.kind, entry.body, deltas
             if len(deltas) == self._limits.max_delta_depth:
@@ -255,6 +272,7 @@ class Pack:
                     offset=offset,
                 )
             deltas.append(entry.payload)
+            budget -= len(entry.payload)
             if isinstance(entry.base, int):
                 current = entry.base
                 continue
@@ -264,8 +282,15 @@ class Pack:
                 return resolved.kind, resolved.body, deltas
             current = local
 
-    def _read_entry(self, handle: BinaryIO, offset: int) -> _Full | _Delta:
-        """Decode the header of one entry and inflate its payload."""
+    def _read_entry(self, handle: BinaryIO, offset: int, budget: int) -> _Full | _Delta:
+        """Decode the header of one entry and inflate its payload.
+
+        Args:
+            handle: Open pack file.
+            offset: Offset of the entry.
+            budget: Delta bytes still available to the chain. A delta whose
+                declared size exceeds it is rejected before it is inflated.
+        """
         if not _HEADER_SIZE <= offset < self._end:
             raise GitFormatError("pack offset lies outside the entry area", offset=offset)
         handle.seek(offset)
@@ -291,9 +316,11 @@ class Pack:
         else:
             raise GitFormatError(f"unsupported pack entry type {type_code}", offset=offset)
 
-        limit = _delta_size_limit(self._limits)
-        if size > limit:
-            raise GitFormatError(f"delta size {size} exceeds {limit} bytes", offset=offset)
+        if size > budget:
+            raise GitFormatError(
+                f"delta size {size} exceeds {budget} bytes left in the budget of its chain",
+                offset=offset,
+            )
         return _Delta(base=base, payload=self._inflate_payload(handle, offset + pos, size))
 
     def _inflate_payload(self, handle: BinaryIO, start: int, size: int) -> bytes:
@@ -358,7 +385,7 @@ def _parse_ofs_distance(raw: bytes, pos: int, offset: int) -> tuple[int, int]:
 
 
 def _delta_size_limit(limits: Limits) -> int:
-    """Return the largest delta stream accepted for entries under ``limits``."""
+    """Return the largest total of delta streams accepted in one chain under ``limits``."""
     return 2 * limits.max_object_size + _DELTA_OVERHEAD
 
 

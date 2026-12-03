@@ -95,6 +95,10 @@ class Repository:
     Instances are created with :meth:`open`. Packs are loaded lazily, and
     objects read through :meth:`read` are kept in a cache bounded by
     ``limits.cache_bytes``.
+
+    An instance mutates its cache, its lazily loaded packs and its cross-pack
+    depth counter without locking, so it is not thread-safe; use one instance
+    per thread or serialise calls externally.
     """
 
     def __init__(self, git_dir: Path, limits: Limits) -> None:
@@ -110,7 +114,8 @@ class Repository:
         self._limits = limits
         self._cache = _ObjectCache(limits.cache_bytes)
         self._packs: list[tuple[PackIndex, Pack]] | None = None
-        # Number of cross-pack base resolutions currently on the stack.
+        # Number of cross-pack base resolutions currently on the stack. Shared
+        # mutable state: it is not guarded against concurrent callers.
         self._base_depth = 0
 
     @classmethod
@@ -252,8 +257,29 @@ class Repository:
         for index, pack in self._load_packs():
             if index.lookup(oid) is not None:
                 return pack.read(oid)
-        loose = self._git_dir / "objects" / oid[:2] / oid[2:]
+        loose = self._contained(self._git_dir / "objects" / oid[:2] / oid[2:])
         return read_loose(loose, oid, self._limits)
+
+    def _contained(self, path: Path) -> Path:
+        """Resolve ``path`` and require the result to lie inside the git directory.
+
+        The path may name a file that does not exist yet; the caller decides
+        what a missing file means.
+
+        Returns:
+            The resolved path, which the caller should open instead of ``path``.
+
+        Raises:
+            GitFormatError: If the path cannot be resolved or resolves outside
+                the git directory.
+        """
+        try:
+            real = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise GitFormatError(f"cannot resolve {path.name}") from exc
+        if not real.is_relative_to(self._git_dir.resolve()):
+            raise GitFormatError(f"{path.name} resolves outside the git directory")
+        return real
 
     def _resolve_base(self, oid: Oid) -> RawObject:
         """Resolve a ``REF_DELTA`` base that a pack does not hold.
@@ -291,34 +317,64 @@ class Repository:
                 or an index or pack is missing, oversized, unreadable or invalid.
         """
         pack_dir = self._git_dir / "objects" / "pack"
-        index_paths = sorted(path for path in pack_dir.glob("*.idx") if path.is_file())
+        try:
+            index_paths = sorted(path for path in pack_dir.glob("*.idx") if path.is_file())
+        except OSError as exc:
+            raise GitFormatError("cannot list the pack directory") from exc
         if len(index_paths) > self._limits.max_packs:
             raise GitFormatError(f"repository has more than {self._limits.max_packs} packs")
         return [self._open_pack(path) for path in index_paths]
 
     def _open_pack(self, idx_path: Path) -> tuple[PackIndex, Pack]:
-        """Parse one index and open the pack it describes."""
-        try:
-            if idx_path.stat().st_size > _MAX_INDEX_BYTES:
-                raise GitFormatError(f"{idx_path.name} is larger than {_MAX_INDEX_BYTES} bytes")
-            index = PackIndex.parse(idx_path.read_bytes())
-        except OSError as exc:
-            raise GitFormatError(f"cannot read {idx_path.name}") from exc
-        try:
-            pack = Pack.open(idx_path.with_suffix(".pack"), index, self._limits, self._resolve_base)
-        except OSError as exc:
-            raise GitFormatError(f"cannot open the pack of {idx_path.name}") from exc
-        return index, pack
+        """Parse one index and open the pack it describes.
+
+        Both files must resolve inside the git directory before either is read.
+        """
+        idx_file = self._contained(idx_path)
+        pack_file = self._contained(idx_path.with_suffix(".pack"))
+        index = PackIndex.parse(_read_capped(idx_file, _MAX_INDEX_BYTES))
+        return index, Pack.open(pack_file, index, self._limits, self._resolve_base)
 
     def _loose_oids(self) -> Iterator[Oid]:
         """Yield the ids named by the files of ``objects/xx/``."""
         objects = self._git_dir / "objects"
         if not objects.is_dir():
             return
-        for fan_out in sorted(objects.iterdir()):
+        for fan_out in _list_dir(objects):
             if len(fan_out.name) != 2 or not fan_out.is_dir():
                 continue
-            for entry in sorted(fan_out.iterdir()):
+            for entry in _list_dir(fan_out):
                 oid = fan_out.name + entry.name
                 if is_oid(oid):
                     yield oid
+
+
+def _read_capped(path: Path, limit: int) -> bytes:
+    """Read a file of at most ``limit`` bytes from a single open.
+
+    Reading ``limit + 1`` bytes from the same handle that the size is judged on
+    means the bytes checked are the bytes returned, even if the file changes.
+
+    Raises:
+        GitFormatError: If the file cannot be read or is larger than ``limit``.
+    """
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as exc:
+        raise GitFormatError(f"cannot read {path.name}") from exc
+    if len(data) > limit:
+        raise GitFormatError(f"{path.name} is larger than {limit} bytes")
+    return data
+
+
+def _list_dir(path: Path) -> list[Path]:
+    """Return the entries of a directory in name order.
+
+    Raises:
+        GitFormatError: If the directory cannot be listed.
+    """
+    try:
+        return sorted(path.iterdir())
+    except OSError as exc:
+        raise GitFormatError(f"cannot list {path.name}") from exc

@@ -26,6 +26,9 @@ _MAX_REF_FILE_BYTES: Final = 4096
 _MAX_REF_NAME_BYTES: Final = 1024
 # Longest accepted line of packed-refs, in characters; a name is at most 1024 bytes.
 _MAX_PACKED_LINE: Final = 4096
+# Directory entries under refs/ that may be visited, as a multiple of max_ref_count.
+# Invalid or duplicate names are skipped but still count, so the walk stays bounded.
+_MAX_VISITED_FACTOR: Final = 10
 _SYMREF_PREFIX: Final = "ref: "
 _FORBIDDEN_CHARS: Final = frozenset(" ~^:?*[\\")
 
@@ -109,13 +112,15 @@ def read_refs(git_dir: Path, *, limits: Limits = _DEFAULT_LIMITS) -> Refs:
     Raises:
         GitFormatError: If ``HEAD`` is missing or unreadable, a ref file or
             packed-refs line is malformed, there are more than
-            ``limits.max_ref_count`` refs, a symbolic ref chain is deeper than
-            five levels, or packed-refs or a ref file exceeds its size cap.
+            ``limits.max_ref_count`` refs, ``refs/`` cannot be listed or holds
+            more than ten times ``limits.max_ref_count`` entries, a symbolic ref
+            chain is deeper than five levels, or packed-refs or a ref file
+            exceeds its size cap.
     """
     root = git_dir.resolve()
     table = _RefTable(limits.max_ref_count)
     _load_packed_refs(root, limits, table)
-    _load_loose_refs(root, table)
+    _load_loose_refs(root, table, _MAX_VISITED_FACTOR * limits.max_ref_count)
 
     head_raw = _read_contained(root, root / "HEAD", _MAX_REF_FILE_BYTES)
     if head_raw is None:
@@ -252,13 +257,14 @@ def _load_packed_refs(root: Path, limits: Limits, table: _RefTable) -> None:
             table.set_direct(current, oid)
 
 
-def _load_loose_refs(root: Path, table: _RefTable) -> None:
+def _load_loose_refs(root: Path, table: _RefTable, max_entries: int) -> None:
     """Add the loose refs under ``refs/`` to ``table``.
 
     Raises:
-        GitFormatError: If a valid ref file is malformed or oversized.
+        GitFormatError: If a valid ref file is malformed or oversized, or the
+            walk of ``refs/`` is unreadable or visits too many entries.
     """
-    for name, path in _loose_ref_files(root):
+    for name, path in _loose_ref_files(root, max_entries):
         if not is_valid_ref_name(name):
             continue
         raw = _read_contained(root, path, _MAX_REF_FILE_BYTES)
@@ -271,26 +277,48 @@ def _load_loose_refs(root: Path, table: _RefTable) -> None:
             table.set_direct(name, value)
 
 
-def _loose_ref_files(root: Path) -> Iterator[tuple[str, Path]]:
+def _loose_ref_files(root: Path, max_entries: int) -> Iterator[tuple[str, Path]]:
     """Yield ``(full name, path)`` for every entry under ``refs/``.
 
     Directories are walked without following symlinks. Symlinked files are
-    yielded and must be checked by the caller.
+    yielded and must be checked by the caller. A missing directory is skipped;
+    any other failure to list one is an error.
+
+    Args:
+        root: Resolved git directory.
+        max_entries: Largest number of directory entries visited, counting
+            files and directories alike and including ones that are skipped later.
+
+    Raises:
+        GitFormatError: If a directory cannot be listed, or more than
+            ``max_entries`` entries are visited.
     """
     pending: list[tuple[str, Path]] = [("refs", root / "refs")]
+    visited = 0
     while pending:
         prefix, directory = pending.pop()
         try:
             with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
+                listing = sorted(
+                    (
+                        (entry.name, Path(entry.path), entry.is_dir(follow_symlinks=False))
+                        for entry in iterator
+                    ),
+                    key=lambda item: item[0],
+                )
         except (FileNotFoundError, NotADirectoryError):
             continue
-        for entry in entries:
-            name = f"{prefix}/{entry.name}"
-            if entry.is_dir(follow_symlinks=False):
-                pending.append((name, Path(entry.path)))
+        except OSError as exc:
+            raise GitFormatError(f"cannot list {prefix}") from exc
+        visited += len(listing)
+        if visited > max_entries:
+            raise GitFormatError(f"refs/ holds more than {max_entries} entries")
+        for name, path, is_dir in listing:
+            full = f"{prefix}/{name}"
+            if is_dir:
+                pending.append((full, path))
             else:
-                yield name, Path(entry.path)
+                yield full, path
 
 
 def _read_contained(root: Path, path: Path, limit: int) -> bytes | None:

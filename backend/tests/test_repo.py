@@ -2,6 +2,7 @@ import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NoReturn
 
 import pytest
 from deltagen import make_delta
@@ -9,6 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from packgen import FullObject, PackItem, RefDelta, index_for, write_pack
 
+from gitscope import repo as repo_module
 from gitscope.errors import GitFormatError, ObjectNotFound
 from gitscope.limits import Limits
 from gitscope.objects import ObjectKind, Oid, oid_of
@@ -311,7 +313,7 @@ def test_index_without_pack_is_rejected(tmp_path: Path) -> None:
         index_for(pack, [oid_of("blob", b"lonely\n")])
     )
 
-    with pytest.raises(GitFormatError, match="cannot open the pack"):
+    with pytest.raises(GitFormatError, match="cannot read pack-x.pack"):
         Repository.open(tmp_path).read(oid_of("blob", b"lonely\n"))
 
 
@@ -395,6 +397,77 @@ def test_cache_budget_holds_for_any_read_sequence(budget: int, reads: list[int])
         for index in reads:
             assert repo.read(oids[index]).body == bodies[index]
             assert repo.cached_bytes <= budget
+
+
+def test_pack_index_symlinked_outside_the_git_dir_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    outside = tmp_path / "outside.idx"
+    outside.write_bytes(b"not read")
+    (git_dir / "objects" / "pack" / "pack-a.idx").symlink_to(outside)
+
+    with pytest.raises(GitFormatError, match="outside the git directory"):
+        Repository.open(tmp_path).read("0" * 40)
+
+
+def test_pack_symlinked_outside_the_git_dir_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    pack_dir = git_dir / "objects" / "pack"
+    (pack_dir / "pack-a.idx").write_bytes(b"not read")
+    outside = tmp_path / "outside.pack"
+    outside.write_bytes(b"not read")
+    (pack_dir / "pack-a.pack").symlink_to(outside)
+
+    with pytest.raises(GitFormatError, match="outside the git directory"):
+        Repository.open(tmp_path).read("0" * 40)
+
+
+def test_loose_object_symlinked_outside_the_git_dir_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"loose\n")
+    path = git_dir / "objects" / oid[:2] / oid[2:]
+    outside = tmp_path / "outside"
+    path.rename(outside)
+    path.symlink_to(outside)
+
+    with pytest.raises(GitFormatError, match="outside the git directory"):
+        Repository.open(tmp_path).read(oid)
+
+
+def test_loose_object_symlinked_inside_the_git_dir_is_followed(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"loose\n")
+    path = git_dir / "objects" / oid[:2] / oid[2:]
+    inside = git_dir / "objects" / "elsewhere"
+    path.rename(inside)
+    path.symlink_to(inside)
+
+    assert Repository.open(tmp_path).read(oid).body == b"loose\n"
+
+
+def test_pack_index_larger_than_its_cap_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    monkeypatch.setattr(repo_module, "_MAX_INDEX_BYTES", 8)
+
+    with pytest.raises(GitFormatError, match="larger than 8 bytes"):
+        Repository.open(tmp_path).read(oid_of("blob", b"a\n"))
+
+
+def test_unlistable_object_store_is_a_format_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _write_loose(git_dir, "blob", b"a\n")
+
+    def refuse(_self: Path) -> NoReturn:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+
+    with pytest.raises(GitFormatError, match="cannot list objects"):
+        list(Repository.open(tmp_path).iter_all_oids())
 
 
 def test_unreadable_pack_index_is_rejected(tmp_path: Path) -> None:

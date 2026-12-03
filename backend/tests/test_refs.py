@@ -1,10 +1,12 @@
 import os
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from gitscope import refs as refs_module
 from gitscope.errors import GitFormatError
 from gitscope.limits import Limits
 from gitscope.refs import is_valid_ref_name, read_refs
@@ -268,6 +270,43 @@ def test_refs_at_the_limit_are_accepted(tmp_path: Path) -> None:
     refs = read_refs(git_dir, limits=Limits(max_ref_count=2))
 
     assert sorted(refs.refs) == ["refs/heads/a", "refs/heads/b"]
+
+
+def test_refs_directory_with_too_many_entries_is_an_error(tmp_path: Path) -> None:
+    git_dir = _git_dir(tmp_path)
+    # With max_ref_count=1 the walk may visit 10 entries; invalid names still count,
+    # and the "heads" directory itself is one entry, so eleven files exceed the cap.
+    for index in range(11):
+        _write(git_dir / "refs" / "heads" / f"x{index}.lock", f"{ONE}\n")
+
+    with pytest.raises(GitFormatError, match="more than 10 entries"):
+        read_refs(git_dir, limits=Limits(max_ref_count=1))
+
+
+def test_refs_directory_at_the_entry_limit_is_accepted(tmp_path: Path) -> None:
+    git_dir = _git_dir(tmp_path)
+    # The "heads" directory is the tenth visited entry together with these nine files.
+    for index in range(9):
+        _write(git_dir / "refs" / "heads" / f"x{index}.lock", f"{ONE}\n")
+
+    refs = read_refs(git_dir, limits=Limits(max_ref_count=1))
+
+    assert refs.refs == {}
+
+
+def test_unlistable_refs_directory_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _git_dir(tmp_path)
+    _write(git_dir / "refs" / "heads" / "main", f"{ONE}\n")
+
+    def refuse(path: str | os.PathLike[str]) -> NoReturn:
+        raise PermissionError(f"denied: {path}")
+
+    monkeypatch.setattr(refs_module.os, "scandir", refuse)
+
+    with pytest.raises(GitFormatError, match="cannot list refs"):
+        read_refs(git_dir)
 
 
 def test_oversized_packed_refs_is_an_error(tmp_path: Path) -> None:
