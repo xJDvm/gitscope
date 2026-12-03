@@ -9,6 +9,8 @@ through the repository, and the number of such hops is bounded by
 """
 
 import itertools
+import os
+import stat
 from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,12 +32,14 @@ from gitscope.objects import (
     parse_tree,
     read_loose,
 )
-from gitscope.pack import Pack
+from gitscope.pack import DeltaBudget, Pack
 from gitscope.refs import Refs, read_refs
 
 _DEFAULT_LIMITS: Final = Limits()
 _MAX_PEEL_TAGS: Final = 10
 _MAX_INDEX_BYTES: Final = 256 * MIB
+# Entries visited across objects/ and its fan-out directories in one walk of the loose store.
+_MAX_LOOSE_ENTRIES: Final = 1_000_000
 # Bookkeeping charged for every cached object, so that empty bodies still count.
 _ENTRY_OVERHEAD: Final = 128
 
@@ -131,16 +135,19 @@ class Repository:
 
         Raises:
             GitFormatError: If ``path/.git`` is a file (gitdir pointers are not
-                supported), or if ``path`` is neither a work tree nor a bare
-                repository.
+                supported), if ``path`` is neither a work tree nor a bare
+                repository, or if the layout cannot be inspected.
         """
         dot_git = path / ".git"
-        if dot_git.is_file():
-            raise GitFormatError(".git files (gitdir pointers) are not supported")
-        if dot_git.is_dir():
-            return cls(dot_git, limits)
-        if (path / "HEAD").is_file() and (path / "objects").is_dir():
-            return cls(path, limits)
+        try:
+            if dot_git.is_file():
+                raise GitFormatError(".git files (gitdir pointers) are not supported")
+            if dot_git.is_dir():
+                return cls(dot_git, limits)
+            if (path / "HEAD").is_file() and (path / "objects").is_dir():
+                return cls(path, limits)
+        except OSError as exc:
+            raise GitFormatError("cannot inspect the repository path") from exc
         raise GitFormatError("not a git repository")
 
     @property
@@ -169,12 +176,25 @@ class Repository:
             ObjectNotFound: If the object is in neither the packs nor the loose store.
             GitFormatError: If ``oid`` is malformed or the object is corrupt.
         """
+        return self._read(oid, DeltaBudget(self._limits))
+
+    def _read(self, oid: Oid, budget: DeltaBudget) -> RawObject:
+        """Read an object by id, charging its delta payloads to ``budget``.
+
+        Args:
+            oid: Object id as 40 lowercase hexadecimal digits.
+            budget: Delta budget of the top-level read this call belongs to.
+
+        Raises:
+            ObjectNotFound: If the object is in neither the packs nor the loose store.
+            GitFormatError: If ``oid`` is malformed or the object is corrupt.
+        """
         if not is_oid(oid):
             raise GitFormatError(f"not an object id: {oid!r}")
         cached = self._cache.get(oid)
         if cached is not None:
             return cached
-        obj = self._read_stored(oid)
+        obj = self._read_stored(oid, budget)
         self._cache.put(obj)
         return obj
 
@@ -252,11 +272,11 @@ class Repository:
             raise GitFormatError(f"object {oid} is a {obj.kind}, not a {kind}", oid=oid)
         return obj.body
 
-    def _read_stored(self, oid: Oid) -> RawObject:
+    def _read_stored(self, oid: Oid, budget: DeltaBudget) -> RawObject:
         """Read an object from the first pack that lists it, or from the loose store."""
         for index, pack in self._load_packs():
             if index.lookup(oid) is not None:
-                return pack.read(oid)
+                return pack.read(oid, budget=budget)
         loose = self._contained(self._git_dir / "objects" / oid[:2] / oid[2:])
         return read_loose(loose, oid, self._limits)
 
@@ -275,18 +295,20 @@ class Repository:
         """
         try:
             real = path.resolve()
+            root = self._git_dir.resolve()
         except (OSError, RuntimeError) as exc:
             raise GitFormatError(f"cannot resolve {path.name}") from exc
-        if not real.is_relative_to(self._git_dir.resolve()):
+        if not real.is_relative_to(root):
             raise GitFormatError(f"{path.name} resolves outside the git directory")
         return real
 
-    def _resolve_base(self, oid: Oid) -> RawObject:
+    def _resolve_base(self, oid: Oid, budget: DeltaBudget) -> RawObject:
         """Resolve a ``REF_DELTA`` base that a pack does not hold.
 
         Each nested call counts one hop of the cross-pack chain. More than
         ``limits.max_delta_depth`` hops are rejected, which also stops cycles
-        that pass through several packs.
+        that pass through several packs. The hop shares ``budget`` with the
+        read that requested it.
 
         Raises:
             GitFormatError: If the chain of cross-pack hops is too long.
@@ -299,7 +321,7 @@ class Repository:
             )
         self._base_depth += 1
         try:
-            return self.read(oid)
+            return self._read(oid, budget)
         finally:
             self._base_depth -= 1
 
@@ -332,18 +354,29 @@ class Repository:
         """
         idx_file = self._contained(idx_path)
         pack_file = self._contained(idx_path.with_suffix(".pack"))
+        _require_regular_file(idx_file)
+        _require_regular_file(pack_file)
         index = PackIndex.parse(_read_capped(idx_file, _MAX_INDEX_BYTES))
         return index, Pack.open(pack_file, index, self._limits, self._resolve_base)
 
     def _loose_oids(self) -> Iterator[Oid]:
-        """Yield the ids named by the files of ``objects/xx/``."""
+        """Yield the ids named by the files of ``objects/xx/``.
+
+        Raises:
+            GitFormatError: If the store cannot be inspected, or the walk visits
+                more than ``_MAX_LOOSE_ENTRIES`` entries.
+        """
         objects = self._git_dir / "objects"
-        if not objects.is_dir():
+        if not _is_dir(objects):
             return
-        for fan_out in _list_dir(objects):
-            if len(fan_out.name) != 2 or not fan_out.is_dir():
+        top = _list_dir(objects, _MAX_LOOSE_ENTRIES)
+        visited = len(top)
+        for fan_out in top:
+            if len(fan_out.name) != 2 or not _is_dir(fan_out):
                 continue
-            for entry in _list_dir(fan_out):
+            listing = _list_dir(fan_out, _MAX_LOOSE_ENTRIES - visited)
+            visited += len(listing)
+            for entry in listing:
                 oid = fan_out.name + entry.name
                 if is_oid(oid):
                     yield oid
@@ -368,13 +401,50 @@ def _read_capped(path: Path, limit: int) -> bytes:
     return data
 
 
-def _list_dir(path: Path) -> list[Path]:
+def _list_dir(path: Path, max_entries: int) -> list[Path]:
     """Return the entries of a directory in name order.
 
+    At most ``max_entries + 1`` entries are read, so a directory with more
+    entries is refused without listing all of them.
+
     Raises:
-        GitFormatError: If the directory cannot be listed.
+        GitFormatError: If the directory cannot be listed or holds more than
+            ``max_entries`` entries.
     """
     try:
-        return sorted(path.iterdir())
+        with os.scandir(path) as iterator:
+            entries = [Path(entry.path) for entry in itertools.islice(iterator, max_entries + 1)]
     except OSError as exc:
         raise GitFormatError(f"cannot list {path.name}") from exc
+    if len(entries) > max_entries:
+        raise GitFormatError(f"{path.name} holds more than {max_entries} entries")
+    return sorted(entries)
+
+
+def _is_dir(path: Path) -> bool:
+    """Return whether ``path`` is a directory.
+
+    Raises:
+        GitFormatError: If the path cannot be inspected.
+    """
+    try:
+        return path.is_dir()
+    except OSError as exc:
+        raise GitFormatError(f"cannot inspect {path.name}") from exc
+
+
+def _require_regular_file(path: Path) -> None:
+    """Check that ``path`` is a regular file before it is opened.
+
+    The check uses ``stat`` rather than ``open``, so a FIFO or device is refused
+    without blocking the reader.
+
+    Raises:
+        GitFormatError: If the file cannot be inspected or is not a regular file.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as exc:
+        raise GitFormatError(f"cannot read {path.name}") from exc
+    if not stat.S_ISREG(mode):
+        raise GitFormatError(f"{path.name} is not a regular file")

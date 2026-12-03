@@ -1,3 +1,5 @@
+import os
+import random
 import zlib
 from collections.abc import Sequence
 from pathlib import Path
@@ -5,6 +7,7 @@ from tempfile import TemporaryDirectory
 from typing import NoReturn
 
 import pytest
+from blocking import raised_without_blocking
 from deltagen import make_delta
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -239,22 +242,27 @@ def test_peel_of_packed_tag_chain(tmp_path: Path) -> None:
     assert Repository.open(tmp_path).peel(outer_oid) == commit
 
 
-def _cross_pack_chain(git_dir: Path, length: int) -> list[Oid]:
-    """Store ``length + 1`` blobs, each in its own pack, as a chain of ``REF_DELTA``s.
+def _store_cross_pack_chain(git_dir: Path, bodies: Sequence[bytes]) -> list[Oid]:
+    """Store ``bodies`` as blobs, each in its own pack, as a chain of ``REF_DELTA``s.
 
-    Pack ``i`` holds blob ``i`` as a delta against blob ``i - 1``, which lives in
-    another pack, so reading the last blob takes ``length`` cross-pack hops.
+    Pack ``i`` holds body ``i`` as a delta against body ``i - 1``, which lives in
+    another pack, so reading the last body takes ``len(bodies) - 1`` cross-pack hops.
     """
-    bodies = [b"base content " * 20]
-    for index in range(1, length + 1):
-        bodies.append(bodies[-1] + f"step {index}\n".encode())
     oids = [oid_of("blob", body) for body in bodies]
     _install_pack(git_dir, "pack-0", _blob_items(bodies[:1]))
-    for index in range(1, length + 1):
+    for index in range(1, len(bodies)):
         delta = make_delta(bodies[index - 1], bodies[index])
         item = RefDelta(base=oids[index - 1], delta=delta)
         _install_pack(git_dir, f"pack-{index}", [(item, oids[index])])
     return oids
+
+
+def _cross_pack_chain(git_dir: Path, length: int) -> list[Oid]:
+    """Store ``length + 1`` growing blobs as a cross-pack chain of ``REF_DELTA``s."""
+    bodies = [b"base content " * 20]
+    for index in range(1, length + 1):
+        bodies.append(bodies[-1] + f"step {index}\n".encode())
+    return _store_cross_pack_chain(git_dir, bodies)
 
 
 def test_cross_pack_ref_delta_is_resolved(tmp_path: Path) -> None:
@@ -283,6 +291,20 @@ def test_cross_pack_chain_beyond_max_delta_depth_is_rejected(tmp_path: Path) -> 
 
     with pytest.raises(GitFormatError, match="cross-pack delta chain"):
         repo.read(oids[4])
+
+
+def test_deltas_alive_across_packs_share_one_budget(tmp_path: Path) -> None:
+    # Each delta is about 900 bytes and the budget of a 1000-byte limit is 2032 bytes.
+    # Two deltas alive at once fit; three, read through three packs, must not. Each read
+    # uses a fresh repository, so that the object cache cannot shorten the chain.
+    git_dir = _make_git_dir(tmp_path)
+    bodies = [random.Random(index).randbytes(900) for index in range(4)]
+    oids = _store_cross_pack_chain(git_dir, bodies)
+    limits = Limits(max_object_size=1000)
+
+    assert Repository.open(tmp_path, limits=limits).read(oids[2]).body == bodies[2]
+    with pytest.raises(GitFormatError, match="delta budget of its read"):
+        Repository.open(tmp_path, limits=limits).read(oids[3])
 
 
 def test_cross_pack_cycle_is_rejected(tmp_path: Path) -> None:
@@ -460,14 +482,103 @@ def test_unlistable_object_store_is_a_format_error(
 ) -> None:
     git_dir = _make_git_dir(tmp_path)
     _write_loose(git_dir, "blob", b"a\n")
+    repo = Repository.open(tmp_path)
+    objects = git_dir / "objects"
+    original_scandir = os.scandir
+
+    def refuse(path: Path) -> object:
+        if path == objects:
+            raise PermissionError("denied")
+        return original_scandir(path)
+
+    monkeypatch.setattr(repo_module.os, "scandir", refuse)
+
+    with pytest.raises(GitFormatError, match="cannot list objects"):
+        list(repo.iter_all_oids())
+
+
+def test_uninspectable_object_store_is_a_format_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    repo = Repository.open(tmp_path)
+    original_is_dir = Path.is_dir
+
+    def refuse(self: Path) -> bool:
+        if self == git_dir / "objects":
+            raise PermissionError("denied")
+        return original_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", refuse)
+
+    with pytest.raises(GitFormatError, match="cannot inspect objects"):
+        list(repo.iter_all_oids())
+
+
+def test_uninspectable_repository_path_is_a_format_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_git_dir(tmp_path)
 
     def refuse(_self: Path) -> NoReturn:
         raise PermissionError("denied")
 
-    monkeypatch.setattr(Path, "iterdir", refuse)
+    monkeypatch.setattr(Path, "is_dir", refuse)
 
-    with pytest.raises(GitFormatError, match="cannot list objects"):
-        list(Repository.open(tmp_path).iter_all_oids())
+    with pytest.raises(GitFormatError, match="cannot inspect the repository path"):
+        Repository.open(tmp_path)
+
+
+def test_git_dir_that_cannot_be_resolved_is_a_format_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"loose\n")
+    original_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if self == git_dir:
+            raise RuntimeError("symlink loop")
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    with pytest.raises(GitFormatError, match="cannot resolve"):
+        Repository.open(tmp_path).read(oid)
+
+
+def test_fifo_in_place_of_a_pack_is_rejected_without_blocking(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    pack = write_pack([FullObject("blob", b"fifo\n")])
+    pack_dir = git_dir / "objects" / "pack"
+    (pack_dir / "pack-f.idx").write_bytes(index_for(pack, [oid_of("blob", b"fifo\n")]))
+    os.mkfifo(pack_dir / "pack-f.pack")
+    repo = Repository.open(tmp_path)
+
+    error = raised_without_blocking(lambda: repo.read(oid_of("blob", b"fifo\n")))
+
+    assert isinstance(error, GitFormatError)
+    assert "not a regular file" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected"),
+    [pytest.param(2, None, id="cap-too-small"), pytest.param(3, True, id="cap-fits")],
+)
+def test_loose_walk_is_bounded_by_the_entry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: int, expected: bool | None
+) -> None:
+    # The store holds ``objects/pack`` and one fan-out directory with one object: three entries.
+    git_dir = _make_git_dir(tmp_path)
+    oid = _write_loose(git_dir, "blob", b"a\n")
+    monkeypatch.setattr(repo_module, "_MAX_LOOSE_ENTRIES", cap)
+    repo = Repository.open(tmp_path)
+
+    if expected is None:
+        with pytest.raises(GitFormatError, match="holds more than 0 entries"):
+            list(repo.iter_all_oids())
+    else:
+        assert list(repo.iter_all_oids()) == [oid]
 
 
 def test_unreadable_pack_index_is_rejected(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
+from blocking import raised_without_blocking
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -388,3 +389,14 @@ def test_accepted_names_have_no_forbidden_pattern(text: str) -> None:
             assert not part.startswith(".")
             assert not part.endswith(".lock")
         assert not any(char in " ~^:?*[\\\t" for char in name)
+
+
+def test_fifo_in_place_of_a_loose_ref_is_rejected_without_blocking(tmp_path: Path) -> None:
+    git_dir = _git_dir(tmp_path)
+    (git_dir / "refs" / "heads").mkdir()
+    os.mkfifo(git_dir / "refs" / "heads" / "topic")
+
+    error = raised_without_blocking(lambda: read_refs(git_dir))
+
+    assert isinstance(error, GitFormatError)
+    assert "not a regular file" in str(error)

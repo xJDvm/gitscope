@@ -38,6 +38,7 @@ def test_limits_defaults_match_design() -> None:
     assert limits.max_tree_entries == 100_000
     assert limits.max_ref_count == 10_000
     assert limits.max_packs == 64
+    assert limits.max_pack_bytes == 4096 * MIB
     assert limits.cache_bytes == 32 * MIB
 
 

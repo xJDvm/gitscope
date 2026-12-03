@@ -22,13 +22,6 @@ from gitscope.limits import Limits
 from gitscope.objects import ObjectKind, Oid, RawObject, oid_of
 from gitscope.zlibio import inflate
 
-RefResolver = Callable[[Oid], RawObject]
-"""Returns a fully resolved object for an id that the pack being read does not hold.
-
-The resolver is responsible for resolving the object itself, including any
-delta chain it may have, and for its own cycle and depth guards.
-"""
-
 _PACK_MAGIC: Final = b"PACK"
 _SUPPORTED_VERSIONS: Final = frozenset({2, 3})
 _HEADER_SIZE: Final = 12
@@ -72,6 +65,64 @@ class _Delta:
 
     base: int | Oid
     payload: bytes
+
+
+class DeltaBudget:
+    """Bytes of inflated delta payloads that may be alive during one top-level read.
+
+    A read opens one budget and shares it with every pack and every cross-pack
+    base it resolves on the way. A payload is charged before it is inflated and
+    released once its delta has been applied, so the payloads alive at any moment
+    of the read never total more than the budget, however many packs the chain
+    crosses.
+
+    The budget is mutable and is not thread-safe.
+    """
+
+    def __init__(self, limits: Limits) -> None:
+        """Create a budget of :func:`_delta_size_limit` bytes for ``limits``.
+
+        Args:
+            limits: Caps that size the budget.
+        """
+        self._remaining = _delta_size_limit(limits)
+
+    @property
+    def remaining(self) -> int:
+        """Bytes of the budget not charged to a live payload."""
+        return self._remaining
+
+    def charge(self, size: int, offset: int) -> None:
+        """Reserve ``size`` bytes for a payload that is about to be inflated.
+
+        Args:
+            size: Declared size of the inflated payload.
+            offset: Offset of the entry, for error reporting.
+
+        Raises:
+            GitFormatError: If ``size`` exceeds the bytes left in the budget.
+        """
+        if size > self._remaining:
+            raise GitFormatError(
+                f"delta size {size} exceeds {self._remaining} bytes left in the delta budget "
+                "of its read",
+                offset=offset,
+            )
+        self._remaining -= size
+
+    def release(self, size: int) -> None:
+        """Return ``size`` bytes charged by :meth:`charge` once the payload is dropped."""
+        self._remaining += size
+
+
+RefResolver = Callable[[Oid, DeltaBudget], RawObject]
+"""Returns a fully resolved object for an id that the pack being read does not hold.
+
+The resolver receives the delta budget of the read it serves and must pass it
+on, so that every payload alive during one top-level read is charged to the same
+budget. It is responsible for resolving the object itself, including any delta
+chain it may have, and for its own cycle and depth guards.
+"""
 
 
 class Pack:
@@ -133,13 +184,15 @@ class Pack:
             idx: Index previously parsed from the matching ``.idx`` file.
             limits: Caps applied while reading entries.
             resolve_ref: Resolver for ``REF_DELTA`` bases stored outside this
-                pack; it receives the base id and returns the resolved object.
+                pack; it receives the base id and the delta budget and returns
+                the resolved object.
 
         Returns:
             The pack, ready for :meth:`read` and :meth:`read_at`.
 
         Raises:
-            GitFormatError: If the file cannot be read, is truncated, is not a
+            GitFormatError: If the file cannot be read, is larger than
+                ``limits.max_pack_bytes``, is truncated, is not a
                 version 2 or 3 pack, declares an object count different from the
                 index, has a trailer that does not match its contents, or has a
                 trailer that differs from the pack checksum recorded in the index.
@@ -148,6 +201,8 @@ class Pack:
             with pack_path.open("rb") as handle:
                 handle.seek(0, 2)
                 size = handle.tell()
+                if size > limits.max_pack_bytes:
+                    raise GitFormatError(f"pack is larger than {limits.max_pack_bytes} bytes")
                 if size < _HEADER_SIZE + _TRAILER_SIZE:
                     raise GitFormatError("pack is truncated")
                 handle.seek(0)
@@ -178,11 +233,13 @@ class Pack:
             raise GitFormatError("pack checksum does not match the index")
         return cls(pack_path, idx, limits, resolve_ref, end=size - _TRAILER_SIZE)
 
-    def read(self, oid: Oid) -> RawObject:
+    def read(self, oid: Oid, *, budget: DeltaBudget | None = None) -> RawObject:
         """Read an object by id and verify its content.
 
         Args:
             oid: Object id as 40 lowercase hexadecimal digits.
+            budget: Delta budget of the enclosing read. A new budget is created
+                when omitted.
 
         Returns:
             The object, whose body hashes to ``oid``.
@@ -195,21 +252,27 @@ class Pack:
         offset = self._idx.lookup(oid)
         if offset is None:
             raise ObjectNotFound(f"object {oid} is not in this pack", oid=oid)
-        kind, body = self.read_at(offset)
+        kind, body = self.read_at(offset, budget=budget)
         if oid_of(kind, body) != oid:
             raise GitFormatError(f"object content does not hash to {oid}", oid=oid, offset=offset)
         return RawObject(oid=oid, kind=kind, body=body)
 
-    def read_at(self, offset: int) -> tuple[ObjectKind, bytes]:
+    def read_at(
+        self, offset: int, *, budget: DeltaBudget | None = None
+    ) -> tuple[ObjectKind, bytes]:
         """Read and fully resolve the entry that starts at ``offset``.
 
         Delta chains are walked iteratively, collecting deltas until a full
         object or an external base is reached, and then applied in reverse
         order. Chains of more than ``max_delta_depth`` deltas and chains that
-        revisit an offset are rejected (invariant P1).
+        revisit an offset are rejected (invariant P1). Every inflated delta is
+        charged to ``budget`` while it is alive, including the deltas of the
+        outer entries while an external base is being resolved.
 
         Args:
             offset: Byte offset of an entry within the pack.
+            budget: Delta budget of the enclosing read. A new budget is created
+                when omitted.
 
         Returns:
             The object type and its body.
@@ -217,46 +280,51 @@ class Pack:
         Raises:
             GitFormatError: If the offset is outside the entry area, an entry
                 header or payload is malformed or truncated, its type is not
-                supported, its size exceeds the limits, the delta payloads of a
-                chain exceed their shared budget, a delta chain is cyclic or too
+                supported, its size exceeds the limits, the delta payloads alive
+                in the read exceed the budget, a delta chain is cyclic or too
                 long, the pack cannot be read, or a delta does not apply.
             ObjectNotFound: If a ``REF_DELTA`` base is missing from the pack and
                 the resolver cannot find it.
         """
+        if budget is None:
+            budget = DeltaBudget(self._limits)
         claimed: list[int] = []
+        deltas: list[bytes] = []
         try:
             with self._path.open("rb") as handle:
-                kind, body, deltas = self._walk_chain(handle, offset, claimed)
+                kind, body = self._walk_chain(handle, offset, claimed, deltas, budget)
+            for payload in reversed(deltas):
+                body = apply_delta(body, payload, max_size=self._limits.max_object_size)
         except OSError as exc:
             raise GitFormatError("cannot read pack entry", offset=offset) from exc
         finally:
             self._in_flight.difference_update(claimed)
-        for payload in reversed(deltas):
-            body = apply_delta(body, payload, max_size=self._limits.max_object_size)
+            budget.release(sum(len(payload) for payload in deltas))
         return kind, body
 
     def _walk_chain(
-        self, handle: BinaryIO, offset: int, claimed: list[int]
-    ) -> tuple[ObjectKind, bytes, list[bytes]]:
+        self,
+        handle: BinaryIO,
+        offset: int,
+        claimed: list[int],
+        deltas: list[bytes],
+        budget: DeltaBudget,
+    ) -> tuple[ObjectKind, bytes]:
         """Follow delta bases until a full object or an external base is found.
-
-        The inflated delta payloads of one chain share a budget of
-        :func:`_delta_size_limit` bytes. The budget is checked against each
-        entry's declared size before it is inflated, so a chain cannot hold more
-        delta memory than that bound however many entries it has.
 
         Args:
             handle: Open pack file.
             offset: Offset of the first entry of the chain.
             claimed: Receives every offset marked as in flight, so the caller
                 can release them.
+            deltas: Receives the inflated delta streams from the outermost entry
+                to the innermost one. Each one is charged to ``budget``, and the
+                caller releases the charge.
+            budget: Delta budget of the enclosing read.
 
         Returns:
-            ``(kind, body, deltas)`` where ``deltas`` lists the delta streams
-            from the outermost entry to the innermost one.
+            ``(kind, body)`` of the full object or of the resolved external base.
         """
-        deltas: list[bytes] = []
-        budget = _delta_size_limit(self._limits)
         current = offset
         while True:
             if current in self._in_flight:
@@ -265,31 +333,35 @@ class Pack:
             claimed.append(current)
             entry = self._read_entry(handle, current, budget)
             if isinstance(entry, _Full):
-                return entry.kind, entry.body, deltas
-            if len(deltas) == self._limits.max_delta_depth:
+                return entry.kind, entry.body
+            deltas.append(entry.payload)
+            if len(deltas) > self._limits.max_delta_depth:
                 raise GitFormatError(
                     f"delta chain is longer than {self._limits.max_delta_depth} deltas",
                     offset=offset,
                 )
-            deltas.append(entry.payload)
-            budget -= len(entry.payload)
             if isinstance(entry.base, int):
                 current = entry.base
                 continue
             local = self._idx.lookup(entry.base)
             if local is None:
-                resolved = self._resolve_ref(entry.base)
-                return resolved.kind, resolved.body, deltas
+                resolved = self._resolve_ref(entry.base, budget)
+                return resolved.kind, resolved.body
             current = local
 
-    def _read_entry(self, handle: BinaryIO, offset: int, budget: int) -> _Full | _Delta:
+    def _read_entry(self, handle: BinaryIO, offset: int, budget: DeltaBudget) -> _Full | _Delta:
         """Decode the header of one entry and inflate its payload.
+
+        A delta is charged to ``budget`` before it is inflated, and the charge
+        is released again if inflation fails. The caller owns the charge of a
+        returned delta.
 
         Args:
             handle: Open pack file.
             offset: Offset of the entry.
-            budget: Delta bytes still available to the chain. A delta whose
-                declared size exceeds it is rejected before it is inflated.
+            budget: Delta budget of the enclosing read. A delta whose declared
+                size exceeds the bytes left in the budget is rejected before it
+                is inflated.
         """
         if not _HEADER_SIZE <= offset < self._end:
             raise GitFormatError("pack offset lies outside the entry area", offset=offset)
@@ -316,12 +388,13 @@ class Pack:
         else:
             raise GitFormatError(f"unsupported pack entry type {type_code}", offset=offset)
 
-        if size > budget:
-            raise GitFormatError(
-                f"delta size {size} exceeds {budget} bytes left in the budget of its chain",
-                offset=offset,
-            )
-        return _Delta(base=base, payload=self._inflate_payload(handle, offset + pos, size))
+        budget.charge(size, offset)
+        try:
+            payload = self._inflate_payload(handle, offset + pos, size)
+        except BaseException:
+            budget.release(size)
+            raise
+        return _Delta(base=base, payload=payload)
 
     def _inflate_payload(self, handle: BinaryIO, start: int, size: int) -> bytes:
         """Inflate the zlib stream that starts at ``start`` and must yield ``size`` bytes."""
@@ -385,7 +458,7 @@ def _parse_ofs_distance(raw: bytes, pos: int, offset: int) -> tuple[int, int]:
 
 
 def _delta_size_limit(limits: Limits) -> int:
-    """Return the largest total of delta streams accepted in one chain under ``limits``."""
+    """Return the largest total of delta streams alive in one read under ``limits``."""
     return 2 * limits.max_object_size + _DELTA_OVERHEAD
 
 

@@ -66,7 +66,8 @@ objects raise `ObjectNotFound(GitFormatError)`.
 
 `Limits` (defaults): `max_object_size = 64 MiB`, `max_delta_depth = 64`,
 `max_commits = 5000` per walk, `max_tree_entries = 100_000`,
-`max_ref_count = 10_000`, `max_packs = 64`, `cache_bytes = 32 MiB`.
+`max_ref_count = 10_000`, `max_packs = 64`, `max_pack_bytes = 4 GiB`,
+`cache_bytes = 32 MiB`.
 
 ### 3.2 Bounded inflate (`zlibio.py`)
 

@@ -26,13 +26,13 @@ from gitscope.errors import GitFormatError, ObjectNotFound
 from gitscope.idx import PackIndex
 from gitscope.limits import MIB, Limits
 from gitscope.objects import ObjectKind, Oid, RawObject, oid_of
-from gitscope.pack import Pack, RefResolver
+from gitscope.pack import DeltaBudget, Pack, RefResolver
 
 PROPERTY = settings(max_examples=100, deadline=None)
 MISSING = "f" * 40
 
 
-def _unresolvable(oid: Oid) -> RawObject:
+def _unresolvable(oid: Oid, _budget: DeltaBudget) -> RawObject:
     """Resolver for packs whose REF_DELTA bases are all inside the pack."""
     raise ObjectNotFound(f"{oid} is not available", oid=oid)
 
@@ -149,9 +149,9 @@ def test_ref_delta_base_in_another_pack_is_resolved_through_the_resolver(tmp_pat
     other_pack = _open(tmp_path, write_pack([FullObject("blob", base)]), [base_oid], name="other")
     requested: list[Oid] = []
 
-    def resolve(oid: Oid) -> RawObject:
+    def resolve(oid: Oid, budget: DeltaBudget) -> RawObject:
         requested.append(oid)
-        return other_pack.read(oid)
+        return other_pack.read(oid, budget=budget)
 
     pack = write_pack([RefDelta(base=base_oid, delta=make_delta(base, target))])
     subject = _open(tmp_path, pack, [oid_of("blob", target)], resolve_ref=resolve, name="subject")
@@ -165,7 +165,7 @@ def test_ref_delta_base_in_the_same_pack_does_not_use_the_resolver(tmp_path: Pat
     target = b"local base, extended\n"
     base_oid = oid_of("blob", base)
 
-    def resolve(oid: Oid) -> RawObject:
+    def resolve(oid: Oid, _budget: DeltaBudget) -> RawObject:
         raise AssertionError(f"resolver called for {oid}")
 
     pack = write_pack([FullObject("blob", base), RefDelta(base_oid, make_delta(base, target))])
@@ -214,11 +214,11 @@ def test_cycle_across_two_packs_is_detected(tmp_path: Path) -> None:
     left = write_pack([RefDelta(base=second, delta=make_delta(b"x", b"y"))])
     right = write_pack([RefDelta(base=first, delta=make_delta(b"x", b"y"))])
 
-    def resolve_left(oid: Oid) -> RawObject:
-        return pack_right.read(oid)
+    def resolve_left(oid: Oid, budget: DeltaBudget) -> RawObject:
+        return pack_right.read(oid, budget=budget)
 
-    def resolve_right(oid: Oid) -> RawObject:
-        return pack_left.read(oid)
+    def resolve_right(oid: Oid, budget: DeltaBudget) -> RawObject:
+        return pack_left.read(oid, budget=budget)
 
     pack_left = _open(tmp_path, left, [first], resolve_ref=resolve_left, name="left")
     pack_right = _open(tmp_path, right, [second], resolve_ref=resolve_right, name="right")
@@ -514,3 +514,81 @@ def test_any_single_byte_change_is_caught_by_the_checksums(data: st.DataObject) 
     idx_data = index_for(pack, [oid_of("blob", body)])
     with TemporaryDirectory() as directory, pytest.raises(GitFormatError):
         _open_bytes(Path(directory), bytes(mutated), idx_data)
+
+
+def test_pack_larger_than_max_pack_bytes_is_rejected(tmp_path: Path) -> None:
+    pack = write_pack([FullObject("blob", b"x")])
+    too_small = Limits(max_pack_bytes=len(pack.data) - 1)
+
+    with pytest.raises(GitFormatError, match=f"pack is larger than {len(pack.data) - 1} bytes"):
+        _open(tmp_path, pack, [oid_of("blob", b"x")], limits=too_small)
+
+
+def test_pack_of_exactly_max_pack_bytes_is_accepted(tmp_path: Path) -> None:
+    body = b"x"
+    pack = write_pack([FullObject("blob", body)])
+    exact = Limits(max_pack_bytes=len(pack.data))
+
+    assert (
+        _open(tmp_path, pack, [oid_of("blob", body)], limits=exact).read(oid_of("blob", body)).body
+        == body
+    )
+
+
+def test_delta_budget_is_released_after_each_delta_is_applied(tmp_path: Path) -> None:
+    # Each literal delta is about 1 KB, so the 2032-byte budget of a 1000-byte limit
+    # holds two of them at once but not three. Reads that share one budget must
+    # therefore hand the bytes back after every delta.
+    base = random.Random(1).randbytes(1000)
+    targets = [random.Random(index).randbytes(1000) for index in range(2, 5)]
+    items: list[PackItem] = [FullObject("blob", base)]
+    items += [OfsDelta(0, make_delta(base, target)) for target in targets]
+    pack = write_pack(items)
+    oids = [oid_of("blob", target) for target in targets]
+    opened = _open(
+        tmp_path, pack, [oid_of("blob", base), *oids], limits=Limits(max_object_size=1000)
+    )
+    budget = DeltaBudget(Limits(max_object_size=1000))
+
+    for offset, target in zip(pack.offsets[1:], targets, strict=True):
+        assert opened.read_at(offset, budget=budget) == ("blob", target)
+    assert budget.remaining == 2 * 1000 + 32
+
+
+def test_failed_inflate_gives_back_its_budget_charge(tmp_path: Path) -> None:
+    base = b"x"
+    delta = make_delta(base, random.Random(3).randbytes(300))
+    pack = write_pack([FullObject("blob", base), OfsDelta(0, delta)])
+    cut = seal(pack.data[:-25])
+    oids = [oid_of("blob", base), "1" * 40]
+    opened = _open_bytes(tmp_path, cut, index_for(SyntheticPack(cut, pack.offsets), oids))
+    budget = DeltaBudget(Limits())
+    before = budget.remaining
+
+    with pytest.raises(GitFormatError, match="truncated"):
+        opened.read_at(pack.offsets[1], budget=budget)
+    assert budget.remaining == before
+
+
+@given(
+    st.lists(
+        st.tuples(st.booleans(), st.integers(min_value=0, max_value=300)),
+        max_size=60,
+    )
+)
+@PROPERTY
+def test_delta_budget_tracks_the_live_bytes_it_has_lent(ops: list[tuple[bool, int]]) -> None:
+    limit = 2 * 100 + 32  # 2 * max_object_size + the allowance for delta overhead
+    budget = DeltaBudget(Limits(max_object_size=100))
+    live: list[int] = []
+    for charge, size in ops:
+        if not charge:
+            if live:
+                budget.release(live.pop())
+        elif size <= budget.remaining:
+            budget.charge(size, 0)
+            live.append(size)
+        else:
+            with pytest.raises(GitFormatError, match="delta budget"):
+                budget.charge(size, 0)
+        assert budget.remaining == limit - sum(live)

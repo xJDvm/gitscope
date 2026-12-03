@@ -17,6 +17,7 @@ class Limits:
         max_tree_entries: Entries accepted in a single tree object.
         max_ref_count: Refs read from a repository.
         max_packs: Packfiles opened from one object store.
+        max_pack_bytes: Largest packfile accepted, in bytes.
         cache_bytes: Memory budget of the object cache.
     """
 
@@ -26,4 +27,5 @@ class Limits:
     max_tree_entries: int = 100_000
     max_ref_count: int = 10_000
     max_packs: int = 64
+    max_pack_bytes: int = 4096 * MIB
     cache_bytes: int = 32 * MIB

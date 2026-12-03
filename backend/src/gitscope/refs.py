@@ -11,6 +11,7 @@ cannot make the reader open anything elsewhere on disk.
 """
 
 import os
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -322,14 +323,18 @@ def _loose_ref_files(root: Path, max_entries: int) -> Iterator[tuple[str, Path]]
 
 
 def _read_contained(root: Path, path: Path, limit: int) -> bytes | None:
-    """Read a file if it resolves inside ``root``.
+    """Read a regular file if it resolves inside ``root``.
+
+    The file type is checked with ``stat`` before the file is opened, so a FIFO
+    or device cannot block the reader.
 
     Returns:
-        The file contents, or ``None`` if the file is missing, unreadable, a
-        directory, or resolves outside ``root``.
+        The file contents, or ``None`` if the file is missing, unreadable, or
+        resolves outside ``root``.
 
     Raises:
-        GitFormatError: If the file is larger than ``limit`` bytes.
+        GitFormatError: If the file exists but is not a regular file, or is
+            larger than ``limit`` bytes.
     """
     try:
         real = path.resolve(strict=True)
@@ -337,6 +342,12 @@ def _read_contained(root: Path, path: Path, limit: int) -> bytes | None:
         return None
     if not real.is_relative_to(root):
         return None
+    try:
+        mode = os.stat(real).st_mode
+    except OSError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise GitFormatError(f"{path.name} is not a regular file")
     try:
         with real.open("rb") as handle:
             data = handle.read(limit + 1)
