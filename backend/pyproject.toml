@@ -6,6 +6,7 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "fastapi==0.163.1",
+    "pydantic==2.14.4",
     "uvicorn==0.54.0",
 ]
 

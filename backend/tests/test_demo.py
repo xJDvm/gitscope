@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+from fastapi import FastAPI
 from gitcli import git_executable, run_git
 
 from gitscope.__main__ import main
@@ -13,6 +14,10 @@ from gitscope.repo import Repository
 pytestmark = pytest.mark.skipif(git_executable() is None, reason="git is not installed")
 
 PACK_OBJECT_TYPES: Final = frozenset({"commit", "tree", "blob", "tag"})
+
+
+def _no_serve(app: FastAPI, host: str, port: int) -> None:
+    """Stand in for the server: these tests never listen on a socket."""
 
 
 def _git(repo: Path, home: Path, *args: str) -> str:
@@ -126,7 +131,7 @@ def test_main_without_demo_flag_explains_and_exits(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Without ``--demo`` the program exits with status 2 and says what to do."""
-    assert main([], demo_path=tmp_path / "demo.git") == 2
+    assert main([], demo_path=tmp_path / "demo.git", environ={}, serve=_no_serve) == 2
     err = capsys.readouterr().err
     assert "--demo" in err
     assert not (tmp_path / "demo.git").exists()
@@ -135,10 +140,10 @@ def test_main_without_demo_flag_explains_and_exits(
 def test_main_builds_demo_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """``--demo`` builds the repository, and a second run reports it without rebuilding."""
     target = tmp_path / "data" / "demo.git"
-    assert main(["--demo"], demo_path=target) == 0
+    assert main(["--demo"], demo_path=target, serve=_no_serve) == 0
     assert "built" in capsys.readouterr().out
     assert (target / "HEAD").is_file()
-    assert main(["--demo"], demo_path=target) == 0
+    assert main(["--demo"], demo_path=target, serve=_no_serve) == 0
     assert "already present" in capsys.readouterr().out
 
 
@@ -147,5 +152,5 @@ def test_main_reports_missing_git(
 ) -> None:
     """Without git on ``PATH`` the build fails with a message and status 1."""
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert main(["--demo"], demo_path=tmp_path / "demo.git") == 1
+    assert main(["--demo"], demo_path=tmp_path / "demo.git", serve=_no_serve) == 1
     assert "git is not installed" in capsys.readouterr().err
