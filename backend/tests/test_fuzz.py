@@ -8,7 +8,9 @@ then read. Each read must return an object whose content hashes to its id, or
 raise :class:`GitFormatError`. Any other exception is a bug.
 """
 
+import hashlib
 import shutil
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -180,29 +182,66 @@ def _read(fixture: Fixture, relative: str) -> bytes:
     return (fixture.root / ".git" / relative).read_bytes()
 
 
-def _check_reads(fixture: Fixture, files: Mapping[str, bytes]) -> None:
-    """Copy the repository, overwrite ``files`` in the copy, and read every object id.
+def _tree_digest(root: Path) -> bytes:
+    """Return a SHA-256 digest over the relative paths and contents of the files under ``root``."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        name = path.relative_to(root).as_posix().encode()
+        digest.update(name + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.digest()
+
+
+def _copy_writable(src: Path, dst: Path) -> None:
+    """Copy the ``.git`` directory ``src`` to ``dst`` so that every copied entry is writable.
+
+    Git creates pack, index and object files read-only, and ``copytree`` keeps those
+    modes, so owner write permission is added to every copied file and directory.
+    """
+    shutil.copytree(src, dst)
+    for path in (dst, *dst.rglob("*")):
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
+
+
+def _read_every_object(fixture: Fixture, root: Path) -> None:
+    """Open the repository under ``root`` and read every object id of the fixture.
 
     Raises:
         AssertionError: If a read returns content that does not hash to its id.
         Exception: Any exception that is not a :class:`GitFormatError` propagates.
     """
+    try:
+        repo = Repository.open(root)
+    except GitFormatError:
+        return
+    for oid in fixture.oids:
+        try:
+            obj = repo.read(oid)
+        except GitFormatError:
+            continue
+        assert obj.oid == oid
+        assert oid_of(obj.kind, obj.body) == oid
+
+
+def _check_reads(fixture: Fixture, files: Mapping[str, bytes]) -> None:
+    """Copy the repository, overwrite ``files`` in the copy, and read every object id.
+
+    The damage is written only to the copy. The ``.git`` directory of the fixture
+    must be byte-for-byte unchanged afterwards.
+
+    Raises:
+        AssertionError: If a read returns content that does not hash to its id, or
+            if the fixture was modified.
+        Exception: Any exception that is not a :class:`GitFormatError` propagates.
+    """
+    source = fixture.root / ".git"
+    before = _tree_digest(source)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "repo"
-        shutil.copytree(fixture.root / ".git", root / ".git")
+        _copy_writable(source, root / ".git")
         for relative, content in files.items():
             (root / ".git" / relative).write_bytes(content)
-        try:
-            repo = Repository.open(root)
-        except GitFormatError:
-            return
-        for oid in fixture.oids:
-            try:
-                obj = repo.read(oid)
-            except GitFormatError:
-                continue
-            assert obj.oid == oid
-            assert oid_of(obj.kind, obj.body) == oid
+        _read_every_object(fixture, root)
+    assert _tree_digest(source) == before, "the fixture repository was modified"
 
 
 def test_undamaged_fixture_reads_every_object(fixture: Fixture) -> None:
