@@ -334,9 +334,14 @@ class Repository:
     def _open_packs(self) -> list[tuple[PackIndex, Pack]]:
         """Open every ``objects/pack/*.idx`` file together with its ``.pack`` file.
 
+        Each pack is hashed when it is opened, so the sizes of the packs are
+        summed first and a pack that would exceed ``limits.max_total_pack_bytes``
+        is refused before it is read.
+
         Raises:
             GitFormatError: If there are more than ``limits.max_packs`` indexes,
-                or an index or pack is missing, oversized, unreadable or invalid.
+                the packs together exceed ``limits.max_total_pack_bytes``, or an
+                index or pack is missing, oversized, unreadable or invalid.
         """
         pack_dir = self._git_dir / "objects" / "pack"
         try:
@@ -345,17 +350,26 @@ class Repository:
             raise GitFormatError("cannot list the pack directory") from exc
         if len(index_paths) > self._limits.max_packs:
             raise GitFormatError(f"repository has more than {self._limits.max_packs} packs")
-        return [self._open_pack(path) for path in index_paths]
+        opened: list[tuple[PackIndex, Pack]] = []
+        total_bytes = 0
+        for idx_path in index_paths:
+            idx_file = self._contained(idx_path)
+            pack_file = self._contained(idx_path.with_suffix(".pack"))
+            _require_regular_file(idx_file)
+            total_bytes += _require_regular_file(pack_file)
+            if total_bytes > self._limits.max_total_pack_bytes:
+                raise GitFormatError(
+                    f"packs exceed {self._limits.max_total_pack_bytes} bytes in total"
+                )
+            opened.append(self._open_pack(idx_file, pack_file))
+        return opened
 
-    def _open_pack(self, idx_path: Path) -> tuple[PackIndex, Pack]:
+    def _open_pack(self, idx_file: Path, pack_file: Path) -> tuple[PackIndex, Pack]:
         """Parse one index and open the pack it describes.
 
-        Both files must resolve inside the git directory before either is read.
+        Both paths must already be resolved inside the git directory and be
+        regular files.
         """
-        idx_file = self._contained(idx_path)
-        pack_file = self._contained(idx_path.with_suffix(".pack"))
-        _require_regular_file(idx_file)
-        _require_regular_file(pack_file)
         index = PackIndex.parse(_read_capped(idx_file, _MAX_INDEX_BYTES))
         return index, Pack.open(pack_file, index, self._limits, self._resolve_base)
 
@@ -433,18 +447,22 @@ def _is_dir(path: Path) -> bool:
         raise GitFormatError(f"cannot inspect {path.name}") from exc
 
 
-def _require_regular_file(path: Path) -> None:
+def _require_regular_file(path: Path) -> int:
     """Check that ``path`` is a regular file before it is opened.
 
     The check uses ``stat`` rather than ``open``, so a FIFO or device is refused
     without blocking the reader.
 
+    Returns:
+        The size of the file in bytes.
+
     Raises:
         GitFormatError: If the file cannot be inspected or is not a regular file.
     """
     try:
-        mode = os.stat(path).st_mode
+        status = os.stat(path)
     except OSError as exc:
         raise GitFormatError(f"cannot read {path.name}") from exc
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(status.st_mode):
         raise GitFormatError(f"{path.name} is not a regular file")
+    return status.st_size

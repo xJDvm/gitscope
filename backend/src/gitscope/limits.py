@@ -18,6 +18,8 @@ class Limits:
         max_ref_count: Refs read from a repository.
         max_packs: Packfiles opened from one object store.
         max_pack_bytes: Largest packfile accepted, in bytes.
+        max_total_pack_bytes: Largest total size of the packfiles of one object
+            store, in bytes.
         cache_bytes: Memory budget of the object cache.
     """
 
@@ -28,4 +30,5 @@ class Limits:
     max_ref_count: int = 10_000
     max_packs: int = 64
     max_pack_bytes: int = 4096 * MIB
+    max_total_pack_bytes: int = 8192 * MIB
     cache_bytes: int = 32 * MIB

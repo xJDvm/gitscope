@@ -3,6 +3,7 @@ import zlib
 from pathlib import Path
 
 import pytest
+from blocking import raised_without_blocking
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -231,6 +232,18 @@ def test_read_loose_directory_in_place_of_file_is_format_error(tmp_path: Path) -
         read_loose(_loose_path(tmp_path, EMPTY_BLOB), EMPTY_BLOB, Limits())
 
     assert not isinstance(info.value, ObjectNotFound)
+
+
+def test_read_loose_fifo_in_place_of_file_is_rejected_without_blocking(tmp_path: Path) -> None:
+    path = _loose_path(tmp_path, EMPTY_BLOB)
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+
+    error = raised_without_blocking(lambda: read_loose(path, EMPTY_BLOB, Limits()))
+
+    assert isinstance(error, GitFormatError)
+    assert not isinstance(error, ObjectNotFound)
+    assert "not a regular file" in str(error)
 
 
 @FUZZ

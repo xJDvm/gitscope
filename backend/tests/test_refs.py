@@ -310,6 +310,71 @@ def test_unlistable_refs_directory_is_an_error(
         read_refs(git_dir)
 
 
+class _FakeEntry:
+    """A ``os.DirEntry`` stand-in that is always a file."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.path = name
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+
+class _EndlessListing:
+    """A directory listing that never runs out, counting how far it is read."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def __enter__(self) -> "_EndlessListing":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def __iter__(self) -> "_EndlessListing":
+        return self
+
+    def __next__(self) -> _FakeEntry:
+        self.reads += 1
+        if self.reads > 1000:
+            raise AssertionError("listing was read past the entry cap")
+        return _FakeEntry(f"ref{self.reads}")
+
+
+def test_loose_ref_directory_over_the_entry_cap_is_rejected(tmp_path: Path) -> None:
+    git_dir = _git_dir(tmp_path)
+    for index in range(11):
+        _write(git_dir / "refs" / "heads" / f"topic{index}", f"{ONE}\n")
+
+    with pytest.raises(GitFormatError, match="holds more than 10 entries"):
+        read_refs(git_dir, limits=Limits(max_ref_count=1))
+
+
+def test_loose_walk_stops_reading_a_listing_at_the_entry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _git_dir(tmp_path)
+    listing = _EndlessListing()
+    monkeypatch.setattr(refs_module.os, "scandir", lambda path: listing)
+
+    with pytest.raises(GitFormatError, match="holds more than 10 entries"):
+        read_refs(git_dir, limits=Limits(max_ref_count=1))
+
+    assert listing.reads == 11
+
+
+def test_git_dir_with_a_symlink_loop_is_a_format_error(tmp_path: Path) -> None:
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    os.symlink(second, first)
+    os.symlink(first, second)
+
+    with pytest.raises(GitFormatError, match="cannot resolve the git directory"):
+        read_refs(first)
+
+
 def test_oversized_packed_refs_is_an_error(tmp_path: Path) -> None:
     git_dir = _git_dir(tmp_path)
     limits = Limits(max_ref_count=1)

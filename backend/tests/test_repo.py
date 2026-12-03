@@ -318,6 +318,19 @@ def test_cross_pack_cycle_is_rejected(tmp_path: Path) -> None:
         Repository.open(tmp_path).read(first)
 
 
+def test_fifo_in_place_of_a_loose_object_is_rejected_without_blocking(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    oid = oid_of("blob", b"fifo\n")
+    (git_dir / "objects" / oid[:2]).mkdir()
+    os.mkfifo(git_dir / "objects" / oid[:2] / oid[2:])
+    repo = Repository.open(tmp_path)
+
+    error = raised_without_blocking(lambda: repo.read(oid))
+
+    assert isinstance(error, GitFormatError)
+    assert "not a regular file" in str(error)
+
+
 def test_too_many_packs_is_rejected(tmp_path: Path) -> None:
     git_dir = _make_git_dir(tmp_path)
     _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
@@ -325,6 +338,30 @@ def test_too_many_packs_is_rejected(tmp_path: Path) -> None:
     repo = Repository.open(tmp_path, limits=Limits(max_packs=1))
 
     with pytest.raises(GitFormatError, match="more than 1 packs"):
+        repo.read(oid_of("blob", b"a\n"))
+
+
+def _pack_bytes(git_dir: Path) -> int:
+    """Return the total size of the ``.pack`` files under ``git_dir``."""
+    return sum(path.stat().st_size for path in (git_dir / "objects" / "pack").glob("*.pack"))
+
+
+def test_packs_within_total_byte_budget_are_read(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    repo = Repository.open(tmp_path, limits=Limits(max_total_pack_bytes=_pack_bytes(git_dir)))
+
+    assert repo.read(oid_of("blob", b"b\n")).body == b"b\n"
+
+
+def test_packs_exceeding_total_byte_budget_are_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    repo = Repository.open(tmp_path, limits=Limits(max_total_pack_bytes=_pack_bytes(git_dir) - 1))
+
+    with pytest.raises(GitFormatError, match="in total"):
         repo.read(oid_of("blob", b"a\n"))
 
 

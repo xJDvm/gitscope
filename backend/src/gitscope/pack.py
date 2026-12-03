@@ -269,6 +269,12 @@ class Pack:
         charged to ``budget`` while it is alive, including the deltas of the
         outer entries while an external base is being resolved.
 
+        This method does not check the path of the pack: :meth:`Pack.open` does,
+        once, before any entry is read. A file swapped after ``open`` is not
+        detected here, but :meth:`read` hashes every object it returns against
+        its id, so a substituted entry is rejected there (the time-of-check to
+        time-of-use window is covered by that hash).
+
         Args:
             offset: Byte offset of an entry within the pack.
             budget: Delta budget of the enclosing read. A new budget is created

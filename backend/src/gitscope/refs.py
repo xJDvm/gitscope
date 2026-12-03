@@ -10,6 +10,7 @@ Files are read only when they resolve inside the git directory, so a symlink
 cannot make the reader open anything elsewhere on disk.
 """
 
+import itertools
 import os
 import stat
 from collections.abc import Iterator
@@ -111,14 +112,17 @@ def read_refs(git_dir: Path, *, limits: Limits = _DEFAULT_LIMITS) -> Refs:
         and ``head`` is ``None`` for an unborn branch.
 
     Raises:
-        GitFormatError: If ``HEAD`` is missing or unreadable, a ref file or
-            packed-refs line is malformed, there are more than
-            ``limits.max_ref_count`` refs, ``refs/`` cannot be listed or holds
-            more than ten times ``limits.max_ref_count`` entries, a symbolic ref
-            chain is deeper than five levels, or packed-refs or a ref file
-            exceeds its size cap.
+        GitFormatError: If the git directory cannot be resolved, ``HEAD`` is
+            missing or unreadable, a ref file or packed-refs line is malformed,
+            there are more than ``limits.max_ref_count`` refs, ``refs/`` cannot
+            be listed or holds more than ten times ``limits.max_ref_count``
+            entries, a symbolic ref chain is deeper than five levels, or
+            packed-refs or a ref file exceeds its size cap.
     """
-    root = git_dir.resolve()
+    try:
+        root = git_dir.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise GitFormatError("cannot resolve the git directory") from exc
     table = _RefTable(limits.max_ref_count)
     _load_packed_refs(root, limits, table)
     _load_loose_refs(root, table, _MAX_VISITED_FACTOR * limits.max_ref_count)
@@ -300,13 +304,13 @@ def _loose_ref_files(root: Path, max_entries: int) -> Iterator[tuple[str, Path]]
         prefix, directory = pending.pop()
         try:
             with os.scandir(directory) as iterator:
-                listing = sorted(
-                    (
-                        (entry.name, Path(entry.path), entry.is_dir(follow_symlinks=False))
-                        for entry in iterator
-                    ),
-                    key=lambda item: item[0],
-                )
+                # Reading one entry past the budget is enough to prove it is exceeded,
+                # so no directory is ever materialised beyond that point.
+                budget = itertools.islice(iterator, max_entries - visited + 1)
+                listing = [
+                    (entry.name, Path(entry.path), entry.is_dir(follow_symlinks=False))
+                    for entry in budget
+                ]
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
@@ -314,6 +318,7 @@ def _loose_ref_files(root: Path, max_entries: int) -> Iterator[tuple[str, Path]]
         visited += len(listing)
         if visited > max_entries:
             raise GitFormatError(f"refs/ holds more than {max_entries} entries")
+        listing.sort(key=lambda item: item[0])
         for name, path, is_dir in listing:
             full = f"{prefix}/{name}"
             if is_dir:

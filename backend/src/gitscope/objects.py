@@ -1,7 +1,9 @@
 """Object ids, loose object reading, and commit, tree and tag parsing."""
 
 import hashlib
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
@@ -166,24 +168,18 @@ def read_loose(path: Path, oid: Oid, limits: Limits) -> RawObject:
         The verified object.
 
     Raises:
-        GitFormatError: If ``oid`` is malformed, the file is unreadable or too
-            large, the zlib stream is corrupt, trailing bytes follow it, the
-            header is malformed, the declared size differs from the content, the
-            content exceeds ``limits.max_object_size``, or the content does not
-            hash to ``oid``.
+        GitFormatError: If ``oid`` is malformed, the file is unreadable, is not a
+            regular file, or is too large, the zlib stream is corrupt, trailing
+            bytes follow it, the header is malformed, the declared size differs
+            from the content, the content exceeds ``limits.max_object_size``, or
+            the content does not hash to ``oid``.
         ObjectNotFound: If no file exists at ``path``.
     """
     if not is_oid(oid):
         raise GitFormatError(f"not an object id: {oid!r}")
     raw_cap = limits.max_object_size + _MAX_HEADER_LEN
     compressed_cap = _compressed_bound(raw_cap)
-    try:
-        with path.open("rb") as handle:
-            compressed = handle.read(compressed_cap + 1)
-    except FileNotFoundError as exc:
-        raise ObjectNotFound(f"object {oid} not found", oid=oid) from exc
-    except OSError as exc:
-        raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
+    compressed = _read_regular(path, oid, compressed_cap)
     if len(compressed) > compressed_cap:
         raise GitFormatError("loose object is larger than the size limit", oid=oid)
 
@@ -323,6 +319,39 @@ def parse_tag(body: bytes) -> Tag:
         tagger=None if tagger is None else _parse_signature(tagger),
         message=message.decode("utf-8", errors="replace"),
     )
+
+
+def _read_regular(path: Path, oid: Oid, limit: int) -> bytes:
+    """Read at most ``limit + 1`` bytes of a regular loose object file.
+
+    The file is opened with ``O_NONBLOCK`` so that a FIFO cannot block the
+    open, and its type is checked on that descriptor before any content is
+    read. The type and the bytes therefore refer to the same file, with no
+    window between the check and the read.
+
+    Raises:
+        ObjectNotFound: If no file exists at ``path``.
+        GitFormatError: If the file cannot be read or is not a regular file.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise ObjectNotFound(f"object {oid} not found", oid=oid) from exc
+    except OSError as exc:
+        raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as exc:
+        os.close(fd)
+        raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
+    if not stat.S_ISREG(mode):
+        os.close(fd)
+        raise GitFormatError(f"object {oid} is not a regular file", oid=oid)
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            return handle.read(limit + 1)
+        except OSError as exc:
+            raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
 
 
 def _compressed_bound(raw_size: int) -> int:
