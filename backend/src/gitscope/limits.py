@@ -20,6 +20,8 @@ class Limits:
         max_pack_bytes: Largest packfile accepted, in bytes.
         max_total_pack_bytes: Largest total size of the packfiles of one object
             store, in bytes.
+        max_total_index_bytes: Largest total size of the index files of one object
+            store, in bytes. Index files are kept in memory while the store is read.
         cache_bytes: Memory budget of the object cache.
     """
 
@@ -31,4 +33,5 @@ class Limits:
     max_packs: int = 64
     max_pack_bytes: int = 4096 * MIB
     max_total_pack_bytes: int = 8192 * MIB
+    max_total_index_bytes: int = 8192 * MIB
     cache_bytes: int = 32 * MIB

@@ -465,3 +465,17 @@ def test_fifo_in_place_of_a_loose_ref_is_rejected_without_blocking(tmp_path: Pat
 
     assert isinstance(error, GitFormatError)
     assert "not a regular file" in str(error)
+
+
+@pytest.mark.parametrize("name", ["HEAD", "packed-refs"])
+def test_fifo_in_place_of_a_root_file_is_rejected_without_blocking(
+    tmp_path: Path, name: str
+) -> None:
+    git_dir = _git_dir(tmp_path)
+    (git_dir / name).unlink(missing_ok=True)
+    os.mkfifo(git_dir / name)
+
+    error = raised_without_blocking(lambda: read_refs(git_dir))
+
+    assert isinstance(error, GitFormatError)
+    assert f"{name} is not a regular file" in str(error)

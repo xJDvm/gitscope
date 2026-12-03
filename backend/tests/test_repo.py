@@ -17,6 +17,7 @@ from gitscope import repo as repo_module
 from gitscope.errors import GitFormatError, ObjectNotFound
 from gitscope.limits import Limits
 from gitscope.objects import ObjectKind, Oid, oid_of
+from gitscope.pack import Pack
 from gitscope.repo import Repository
 
 PROPERTY = settings(max_examples=30, deadline=None)
@@ -624,3 +625,140 @@ def test_unreadable_pack_index_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(GitFormatError):
         Repository.open(tmp_path).read("0" * 40)
+
+
+class _IndexEntry:
+    """A ``os.DirEntry`` stand-in for an ``.idx`` file."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return True
+
+
+class _EndlessPackListing:
+    """A pack directory listing that never ends, failing if read well past its cap."""
+
+    def __init__(self, max_packs: int) -> None:
+        self._max_packs = max_packs
+        self.reads = 0
+
+    def __enter__(self) -> "_EndlessPackListing":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def __iter__(self) -> "_EndlessPackListing":
+        return self
+
+    def __next__(self) -> _IndexEntry:
+        self.reads += 1
+        if self.reads > self._max_packs + 2:
+            raise AssertionError("pack listing was read past the pack cap")
+        return _IndexEntry(f"pack-{self.reads}.idx")
+
+
+def test_pack_listing_stops_at_the_pack_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_git_dir(tmp_path)
+    listing = _EndlessPackListing(max_packs=3)
+    monkeypatch.setattr(repo_module.os, "scandir", lambda path: listing)
+    repo = Repository.open(tmp_path, limits=Limits(max_packs=3))
+
+    with pytest.raises(GitFormatError, match="more than 3 packs"):
+        repo.read("0" * 40)
+    assert listing.reads == 4
+
+
+def test_companion_files_do_not_count_towards_the_pack_cap(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    for name in ("pack-a.rev", "pack-b.rev", "pack-b.keep", "pack-c.bitmap"):
+        (git_dir / "objects" / "pack" / name).write_bytes(b"")
+    repo = Repository.open(tmp_path, limits=Limits(max_packs=2))
+
+    assert repo.read(oid_of("blob", b"a\n")).body == b"a\n"
+
+
+def test_pack_directory_symlinked_outside_the_git_dir_is_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    pack_dir = git_dir / "objects" / "pack"
+    pack_dir.rmdir()
+    outside = tmp_path / "outside-packs"
+    outside.mkdir()
+    pack_dir.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(GitFormatError, match="outside the git directory"):
+        Repository.open(tmp_path).read("0" * 40)
+
+
+def _index_bytes(git_dir: Path) -> int:
+    """Return the total size of the ``.idx`` files under ``git_dir``."""
+    return sum(path.stat().st_size for path in (git_dir / "objects" / "pack").glob("*.idx"))
+
+
+def test_index_files_within_total_byte_budget_are_read(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    limits = Limits(max_total_index_bytes=_index_bytes(git_dir))
+    repo = Repository.open(tmp_path, limits=limits)
+
+    assert repo.read(oid_of("blob", b"b\n")).body == b"b\n"
+
+
+def test_index_files_exceeding_total_byte_budget_are_rejected(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+    limits = Limits(max_total_index_bytes=_index_bytes(git_dir) - 1)
+    repo = Repository.open(tmp_path, limits=limits)
+
+    with pytest.raises(GitFormatError, match="index files exceed .* bytes in total"):
+        repo.read(oid_of("blob", b"a\n"))
+
+
+def test_index_budget_is_checked_before_any_pack_is_hashed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    _install_pack(git_dir, "pack-a", _blob_items([b"a\n"]))
+    _install_pack(git_dir, "pack-b", _blob_items([b"b\n"]))
+
+    def forbid(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("a pack was opened before the index budget was checked")
+
+    monkeypatch.setattr(Pack, "open", forbid)
+    limits = Limits(max_total_index_bytes=_index_bytes(git_dir) - 1)
+
+    with pytest.raises(GitFormatError, match="index files exceed"):
+        Repository.open(tmp_path, limits=limits).read(oid_of("blob", b"a\n"))
+
+
+def test_index_path_that_became_a_fifo_is_rejected_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    fifo = git_dir / "objects" / "pack" / "pack-f.idx"
+    os.mkfifo(fifo)
+    monkeypatch.setattr(repo_module, "_list_pack_indexes", lambda _dir, _max: [fifo])
+    repo = Repository.open(tmp_path)
+
+    error = raised_without_blocking(lambda: repo.read("0" * 40))
+
+    assert isinstance(error, GitFormatError)
+    assert "pack-f.idx is not a regular file" in str(error)
+
+
+def test_fifo_named_like_an_index_is_skipped_without_blocking(tmp_path: Path) -> None:
+    git_dir = _make_git_dir(tmp_path)
+    os.mkfifo(git_dir / "objects" / "pack" / "pack-f.idx")
+    repo = Repository.open(tmp_path)
+
+    error = raised_without_blocking(lambda: repo.read("0" * 40))
+
+    assert isinstance(error, ObjectNotFound)

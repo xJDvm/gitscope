@@ -1,14 +1,13 @@
 """Object ids, loose object reading, and commit, tree and tag parsing."""
 
 import hashlib
-import os
 import re
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
 from gitscope.errors import GitFormatError, ObjectNotFound
+from gitscope.fsio import NotRegularFileError, read_regular
 from gitscope.limits import Limits
 from gitscope.zlibio import inflate
 
@@ -324,34 +323,18 @@ def parse_tag(body: bytes) -> Tag:
 def _read_regular(path: Path, oid: Oid, limit: int) -> bytes:
     """Read at most ``limit + 1`` bytes of a regular loose object file.
 
-    The file is opened with ``O_NONBLOCK`` so that a FIFO cannot block the
-    open, and its type is checked on that descriptor before any content is
-    read. The type and the bytes therefore refer to the same file, with no
-    window between the check and the read.
-
     Raises:
         ObjectNotFound: If no file exists at ``path``.
         GitFormatError: If the file cannot be read or is not a regular file.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        return read_regular(path, limit)
     except FileNotFoundError as exc:
         raise ObjectNotFound(f"object {oid} not found", oid=oid) from exc
+    except NotRegularFileError as exc:
+        raise GitFormatError(f"object {oid} is not a regular file", oid=oid) from exc
     except OSError as exc:
         raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
-    try:
-        mode = os.fstat(fd).st_mode
-    except OSError as exc:
-        os.close(fd)
-        raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
-    if not stat.S_ISREG(mode):
-        os.close(fd)
-        raise GitFormatError(f"object {oid} is not a regular file", oid=oid)
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            return handle.read(limit + 1)
-        except OSError as exc:
-            raise GitFormatError(f"cannot read object {oid}", oid=oid) from exc
 
 
 def _compressed_bound(raw_size: int) -> int:

@@ -1,3 +1,4 @@
+import os
 import random
 import tracemalloc
 from collections.abc import Sequence
@@ -5,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from blocking import raised_without_blocking
 from deltagen import make_delta
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -454,7 +456,7 @@ def test_pack_path_that_is_a_directory_is_a_format_error(tmp_path: Path) -> None
     index = PackIndex.parse(index_for(pack, [oid_of("blob", body)]))
     (tmp_path / "dir.pack").mkdir()
 
-    with pytest.raises(GitFormatError, match="cannot read dir.pack"):
+    with pytest.raises(GitFormatError, match="dir.pack is not a regular file"):
         Pack.open(tmp_path / "dir.pack", index, Limits(), _unresolvable)
 
 
@@ -592,3 +594,31 @@ def test_delta_budget_tracks_the_live_bytes_it_has_lent(ops: list[tuple[bool, in
             with pytest.raises(GitFormatError, match="delta budget"):
                 budget.charge(size, 0)
         assert budget.remaining == limit - sum(live)
+
+
+def test_pack_path_that_is_a_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
+    body = b"fifo\n"
+    pack = write_pack([FullObject("blob", body)])
+    index = PackIndex.parse(index_for(pack, [oid_of("blob", body)]))
+    fifo = tmp_path / "pack.pack"
+    os.mkfifo(fifo)
+
+    error = raised_without_blocking(lambda: Pack.open(fifo, index, Limits(), _unresolvable))
+
+    assert isinstance(error, GitFormatError)
+    assert "pack.pack is not a regular file" in str(error)
+
+
+def test_pack_replaced_by_a_fifo_after_open_is_rejected_without_blocking(tmp_path: Path) -> None:
+    body = b"swapped\n"
+    oid = oid_of("blob", body)
+    pack = write_pack([FullObject("blob", body)])
+    opened = _open(tmp_path, pack, [oid])
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    os.replace(fifo, tmp_path / "pack.pack")
+    first_entry = 12
+
+    error = raised_without_blocking(lambda: opened.read_at(first_entry))
+
+    assert isinstance(error, GitFormatError)

@@ -17,6 +17,7 @@ from typing import BinaryIO, Final
 
 from gitscope.delta import apply_delta
 from gitscope.errors import GitFormatError, ObjectNotFound
+from gitscope.fsio import NotRegularFileError, open_regular
 from gitscope.idx import PackIndex
 from gitscope.limits import Limits
 from gitscope.objects import ObjectKind, Oid, RawObject, oid_of
@@ -177,7 +178,18 @@ class Pack:
         """Open and verify a packfile against its index.
 
         The whole file is hashed once, so a corrupt or substituted pack is
-        rejected before any entry is read (invariant P2).
+        rejected before any entry is read (invariant P2). Hashing reads every
+        byte of the pack, so the cost of opening is proportional to the pack
+        size, which is capped by ``limits.max_pack_bytes``. The repository caps
+        the summed size of its packs by ``limits.max_total_pack_bytes`` before
+        any of them is opened.
+
+        The file is opened with ``O_NONBLOCK`` and its type is checked on the
+        same descriptor. The size is then read from that handle with a seek to
+        the end, and the hash covers exactly that many bytes. A file that grows
+        after the size is read is not hashed beyond it, so a pack that is
+        appended to after the check is not detected here. Per-object hashes in
+        :meth:`read` still reject any entry that does not match its id.
 
         Args:
             pack_path: Location of the ``.pack`` file.
@@ -198,7 +210,7 @@ class Pack:
                 trailer that differs from the pack checksum recorded in the index.
         """
         try:
-            with pack_path.open("rb") as handle:
+            with open_regular(pack_path) as handle:
                 handle.seek(0, 2)
                 size = handle.tell()
                 if size > limits.max_pack_bytes:
@@ -224,6 +236,8 @@ class Pack:
                     digest.update(chunk)
                     remaining -= len(chunk)
                 trailer = handle.read(_TRAILER_SIZE)
+        except NotRegularFileError as exc:
+            raise GitFormatError(f"{pack_path.name} is not a regular file") from exc
         except OSError as exc:
             raise GitFormatError(f"cannot read {pack_path.name}") from exc
 
@@ -297,7 +311,7 @@ class Pack:
         claimed: list[int] = []
         deltas: list[bytes] = []
         try:
-            with self._path.open("rb") as handle:
+            with open_regular(self._path) as handle:
                 kind, body = self._walk_chain(handle, offset, claimed, deltas, budget)
             for payload in reversed(deltas):
                 body = apply_delta(body, payload, max_size=self._limits.max_object_size)

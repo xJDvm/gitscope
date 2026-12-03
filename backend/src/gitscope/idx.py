@@ -95,7 +95,9 @@ class PackIndex:
         if large_size < 0 or large_size % 8:
             raise GitFormatError("pack index size does not match its entry count")
 
-        if hashlib.sha1(data[:-_SHA_LEN], usedforsecurity=False).digest() != data[-_SHA_LEN:]:
+        # A memoryview hashes the file without copying it.
+        covered = memoryview(data)[:-_SHA_LEN]
+        if hashlib.sha1(covered, usedforsecurity=False).digest() != data[-_SHA_LEN:]:
             raise GitFormatError("pack index checksum does not match its contents")
 
         index = cls(data, fanout)

@@ -12,13 +12,13 @@ cannot make the reader open anything elsewhere on disk.
 
 import itertools
 import os
-import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from gitscope.errors import GitFormatError
+from gitscope.fsio import NotRegularFileError, read_regular
 from gitscope.limits import Limits
 from gitscope.objects import Oid, is_oid
 
@@ -330,8 +330,8 @@ def _loose_ref_files(root: Path, max_entries: int) -> Iterator[tuple[str, Path]]
 def _read_contained(root: Path, path: Path, limit: int) -> bytes | None:
     """Read a regular file if it resolves inside ``root``.
 
-    The file type is checked with ``stat`` before the file is opened, so a FIFO
-    or device cannot block the reader.
+    The file is opened without blocking and its type is checked on the open
+    descriptor, so a FIFO or device cannot block the reader.
 
     Returns:
         The file contents, or ``None`` if the file is missing, unreadable, or
@@ -348,14 +348,9 @@ def _read_contained(root: Path, path: Path, limit: int) -> bytes | None:
     if not real.is_relative_to(root):
         return None
     try:
-        mode = os.stat(real).st_mode
-    except OSError:
-        return None
-    if not stat.S_ISREG(mode):
-        raise GitFormatError(f"{path.name} is not a regular file")
-    try:
-        with real.open("rb") as handle:
-            data = handle.read(limit + 1)
+        data = read_regular(real, limit)
+    except NotRegularFileError as exc:
+        raise GitFormatError(f"{path.name} is not a regular file") from exc
     except OSError:
         return None
     if len(data) > limit:

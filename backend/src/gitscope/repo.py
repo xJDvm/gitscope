@@ -10,13 +10,13 @@ through the repository, and the number of such hops is bounded by
 
 import itertools
 import os
-import stat
 from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
 from gitscope.errors import GitFormatError
+from gitscope.fsio import NotRegularFileError, read_regular, regular_size
 from gitscope.idx import PackIndex
 from gitscope.limits import MIB, Limits
 from gitscope.objects import (
@@ -257,6 +257,11 @@ class Repository:
 
         Packed objects are yielded first, in index order, followed by loose
         objects that are not already yielded.
+
+        Memory: the ids already yielded are kept in a set, so that an object
+        stored both packed and loose is reported once. The set grows with the
+        number of objects and is not capped by :class:`Limits`; this cost is
+        accepted in DESIGN.md (section 3.8) as the price of exact deduplication.
         """
         seen: set[Oid] = set()
         packed = (oid for index, _ in self._load_packs() for oid, _ in index.offsets())
@@ -334,35 +339,38 @@ class Repository:
     def _open_packs(self) -> list[tuple[PackIndex, Pack]]:
         """Open every ``objects/pack/*.idx`` file together with its ``.pack`` file.
 
-        Each pack is hashed when it is opened, so the sizes of the packs are
-        summed first and a pack that would exceed ``limits.max_total_pack_bytes``
-        is refused before it is read.
+        The pack directory is resolved inside the git directory and listed
+        lazily. Every file is sized on an open descriptor before any of them is
+        read: the summed index sizes are checked against
+        ``limits.max_total_index_bytes`` and the summed pack sizes against
+        ``limits.max_total_pack_bytes``, so no pack is hashed once the budget is
+        exceeded.
 
         Raises:
             GitFormatError: If there are more than ``limits.max_packs`` indexes,
-                the packs together exceed ``limits.max_total_pack_bytes``, or an
+                the indexes together exceed ``limits.max_total_index_bytes``, the
+                packs together exceed ``limits.max_total_pack_bytes``, or an
                 index or pack is missing, oversized, unreadable or invalid.
         """
-        pack_dir = self._git_dir / "objects" / "pack"
-        try:
-            index_paths = sorted(path for path in pack_dir.glob("*.idx") if path.is_file())
-        except OSError as exc:
-            raise GitFormatError("cannot list the pack directory") from exc
-        if len(index_paths) > self._limits.max_packs:
-            raise GitFormatError(f"repository has more than {self._limits.max_packs} packs")
-        opened: list[tuple[PackIndex, Pack]] = []
-        total_bytes = 0
-        for idx_path in index_paths:
+        pack_dir = self._contained(self._git_dir / "objects" / "pack")
+        files: list[tuple[Path, Path]] = []
+        total_index_bytes = 0
+        total_pack_bytes = 0
+        for idx_path in _list_pack_indexes(pack_dir, self._limits.max_packs):
             idx_file = self._contained(idx_path)
             pack_file = self._contained(idx_path.with_suffix(".pack"))
-            _require_regular_file(idx_file)
-            total_bytes += _require_regular_file(pack_file)
-            if total_bytes > self._limits.max_total_pack_bytes:
+            total_index_bytes += _regular_size(idx_file)
+            if total_index_bytes > self._limits.max_total_index_bytes:
+                raise GitFormatError(
+                    f"index files exceed {self._limits.max_total_index_bytes} bytes in total"
+                )
+            total_pack_bytes += _regular_size(pack_file)
+            if total_pack_bytes > self._limits.max_total_pack_bytes:
                 raise GitFormatError(
                     f"packs exceed {self._limits.max_total_pack_bytes} bytes in total"
                 )
-            opened.append(self._open_pack(idx_file, pack_file))
-        return opened
+            files.append((idx_file, pack_file))
+        return [self._open_pack(idx_file, pack_file) for idx_file, pack_file in files]
 
     def _open_pack(self, idx_file: Path, pack_file: Path) -> tuple[PackIndex, Pack]:
         """Parse one index and open the pack it describes.
@@ -397,22 +405,69 @@ class Repository:
 
 
 def _read_capped(path: Path, limit: int) -> bytes:
-    """Read a file of at most ``limit`` bytes from a single open.
+    """Read a regular file of at most ``limit`` bytes from a single open.
 
-    Reading ``limit + 1`` bytes from the same handle that the size is judged on
-    means the bytes checked are the bytes returned, even if the file changes.
+    Reading ``limit + 1`` bytes from the same descriptor that the type is
+    checked on means the bytes checked are the bytes returned, even if the file
+    changes.
 
     Raises:
-        GitFormatError: If the file cannot be read or is larger than ``limit``.
+        GitFormatError: If the file cannot be read, is not a regular file, or is
+            larger than ``limit``.
     """
     try:
-        with path.open("rb") as handle:
-            data = handle.read(limit + 1)
+        data = read_regular(path, limit)
+    except NotRegularFileError as exc:
+        raise GitFormatError(f"{path.name} is not a regular file") from exc
     except OSError as exc:
         raise GitFormatError(f"cannot read {path.name}") from exc
     if len(data) > limit:
         raise GitFormatError(f"{path.name} is larger than {limit} bytes")
     return data
+
+
+def _regular_size(path: Path) -> int:
+    """Return the size of a regular file, measured on an open descriptor.
+
+    Raises:
+        GitFormatError: If the file cannot be read or is not a regular file.
+    """
+    try:
+        return regular_size(path)
+    except NotRegularFileError as exc:
+        raise GitFormatError(f"{path.name} is not a regular file") from exc
+    except OSError as exc:
+        raise GitFormatError(f"cannot read {path.name}") from exc
+
+
+def _list_pack_indexes(pack_dir: Path, max_packs: int) -> list[Path]:
+    """Return the ``.idx`` files of a pack directory in name order.
+
+    Entries are read lazily and the listing stops once ``max_packs + 1`` indexes
+    have been seen, so a directory with too many packs is refused without
+    listing all of it. Other entries are not counted, because a pack normally
+    sits beside its ``.pack`` file and optional companions.
+
+    Raises:
+        GitFormatError: If the directory cannot be listed or holds more than
+            ``max_packs`` indexes.
+    """
+    if not _is_dir(pack_dir):
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(pack_dir) as iterator:
+            for entry in iterator:
+                if not entry.name.endswith(".idx") or not entry.is_file():
+                    continue
+                found.append(pack_dir / entry.name)
+                if len(found) > max_packs:
+                    break
+    except OSError as exc:
+        raise GitFormatError("cannot list the pack directory") from exc
+    if len(found) > max_packs:
+        raise GitFormatError(f"repository has more than {max_packs} packs")
+    return sorted(found)
 
 
 def _list_dir(path: Path, max_entries: int) -> list[Path]:
@@ -445,24 +500,3 @@ def _is_dir(path: Path) -> bool:
         return path.is_dir()
     except OSError as exc:
         raise GitFormatError(f"cannot inspect {path.name}") from exc
-
-
-def _require_regular_file(path: Path) -> int:
-    """Check that ``path`` is a regular file before it is opened.
-
-    The check uses ``stat`` rather than ``open``, so a FIFO or device is refused
-    without blocking the reader.
-
-    Returns:
-        The size of the file in bytes.
-
-    Raises:
-        GitFormatError: If the file cannot be inspected or is not a regular file.
-    """
-    try:
-        status = os.stat(path)
-    except OSError as exc:
-        raise GitFormatError(f"cannot read {path.name}") from exc
-    if not stat.S_ISREG(status.st_mode):
-        raise GitFormatError(f"{path.name} is not a regular file")
-    return status.st_size

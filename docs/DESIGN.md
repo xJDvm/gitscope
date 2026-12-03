@@ -40,6 +40,7 @@ backend/            Python 3.11, FastAPI, package src/gitscope
   src/gitscope/
     errors.py       GitFormatError(message, *, oid=None, offset=None)
     limits.py       Limits dataclass (all caps below, overridable in tests)
+    fsio.py         non-blocking, type-checked file reads shared by the readers
     zlibio.py       bounded inflate
     objects.py      object header, commit/tree/tag parsing, oid helpers
     delta.py        delta varints + apply_delta
@@ -69,7 +70,14 @@ objects raise `ObjectNotFound(GitFormatError)`.
 `max_ref_count = 10_000`, `max_packs = 64`, `max_pack_bytes = 4 GiB`,
 `max_total_pack_bytes = 8 GiB` (sum over all packs of one store, checked from
 file sizes before any pack is hashed, so opening a store never reads more than
-this budget), `cache_bytes = 32 MiB`.
+this budget), `max_total_index_bytes = 8 GiB` (sum over all `.idx` files of one
+store, checked from file sizes before any index is read, because the index
+bytes stay in memory while the store is open), `cache_bytes = 32 MiB`.
+
+Every file the readers open (loose objects, `.idx`, `.pack`, refs, `HEAD`,
+`packed-refs`) goes through `fsio.open_regular`: the open uses `O_NONBLOCK`, so
+a FIFO cannot block it, and the regular-file check is made with `fstat` on that
+same descriptor. Sizes are taken the same way (`fsio.regular_size`).
 
 ### 3.2 Bounded inflate (`zlibio.py`)
 
@@ -149,6 +157,19 @@ check `is_relative_to`).
 body)` tries packs then loose; `commit(oid)`, `tree(oid)`, `tag(oid)` parse;
 `peel(oid)` follows tags to a commit (≤ 10 levels). LRU cache keyed by oid,
 bounded by bytes. `iter_all_oids()` for the differential tests.
+
+Pack listing: `objects/pack` is resolved inside the git directory, then scanned
+lazily. The scan stops after `max_packs + 1` `.idx` entries, so a directory with
+too many packs is refused without listing all of it. Other entries (`.pack`,
+`.rev`, `.keep`, ...) do not count: a store with 64 packs legitimately holds
+more than 64 files, so a cap on all entries would refuse valid repositories.
+
+Memory of `iter_all_oids()` (decision): the ids already yielded are kept in a
+set, so an object stored in several places (two packs, or packed and loose) is
+yielded once. The set grows with the number of objects in the store, about one
+string per object, and is not capped by `Limits`. Exact deduplication across
+packs needs such a set; a streaming alternative would have to accept duplicate
+ids. The method serves the differential tests and is not on the request path.
 
 ### 3.9 History (`history.py`)
 

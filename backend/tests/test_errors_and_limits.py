@@ -40,6 +40,7 @@ def test_limits_defaults_match_design() -> None:
     assert limits.max_packs == 64
     assert limits.max_pack_bytes == 4096 * MIB
     assert limits.max_total_pack_bytes == 8192 * MIB
+    assert limits.max_total_index_bytes == 8192 * MIB
     assert limits.cache_bytes == 32 * MIB
 
 
